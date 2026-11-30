@@ -2375,7 +2375,7 @@ export function staticAttentionInputs(model: Uint8Array, read?: ExternalReader, 
           return null;
         },
         extraInputs() {
-          const added = [tensorValueInfo(GRAPH_INPUT, SEQLENS_INPUT, TENSOR_TYPE_INT32, [1]), tensorValueInfo(GRAPH_INPUT, TOTAL_LENGTH_INPUT, TENSOR_TYPE_INT32, [])];
+          const added = [tensorValueInfo(GRAPH_INPUT, SEQLENS_INPUT, TENSOR_TYPE_INT32, ['batch']), tensorValueInfo(GRAPH_INPUT, TOTAL_LENGTH_INPUT, TENSOR_TYPE_INT32, [])];
           for (const name of new Set(convStarts.values())) added.push(int64Initializer(name, [Number(name.slice(CONV_START.length))]));
           if (rotaryFrequencies) {
             const half = (rotaryFrequencies as Float32Array).length;
