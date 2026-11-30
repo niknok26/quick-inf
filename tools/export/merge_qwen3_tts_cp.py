@@ -7,7 +7,8 @@ Built from the builder's code-predictor graph chained 15 times (same weight init
 (GatherBlockQuantized, one table per codebook) and top-k (50) / temperature (0.9) sampling as Gumbel-max over the
 logits at or above the 50th largest (argmax(logit + TEMP*g) = argmax(logit/TEMP + g)). Everything stays in float32 or goes straight from ArgMax to the lookup: int64 Reshape/Add/GatherElements
 run on the CPU in ONNX Runtime WebGPU and would cost a GPU round trip per step.
-usage: merge_cp.py CP_MODEL.onnx CODEC_EMBED_Q4.onnx OUT.onnx [--nopast]
+usage: merge_cp.py CP_MODEL.onnx CODEC_EMBED_Q4.onnx OUT.onnx [--nopast] [--batch B]
+--batch B: B streams (slides) per run: hidden [B,1,H], c0 [B,1], gumbel [B,15,2048] (the noise of stream b, step k in row [b,k]), codes [B,15], embed_sum [B,1,H]; B=1 keeps the original [15,1,2048] noise layout.
 """
 import sys
 import numpy as np
@@ -17,6 +18,7 @@ from onnx import helper, numpy_helper, TensorProto
 cp_path, emb_path, dst = sys.argv[1:4]
 NOPAST = "--nopast" in sys.argv
 NOTOPK = "--notopk" in sys.argv  # timing experiment only: sample from all 2048 logits
+BATCH = int(sys.argv[sys.argv.index("--batch") + 1]) if "--batch" in sys.argv else 1
 STEPS, GROUP, LAYERS, H, TOPK, TEMP, VOCAB = 15, 2048, 5, 1024, 50, 0.9, 3072
 
 m = onnx.load(cp_path, load_external_data=False)
@@ -79,7 +81,7 @@ for k in range(STEPS):
         mapping[name] = name if k == 0 else f"s{k-1}/{present_names[i]}"
     def r(name, p=p, mapping=mapping):
         return name if name == "" or name in inits else mapping.get(name, p + name)
-    const(p + "attention_mask", np.ones((1, 2 + k), dtype=np.int64))
+    const(p + "attention_mask", np.ones((BATCH, 2 + k), dtype=np.int64))
     for n in g.node:
         ins = [r(i) for i in n.input]
         if NOPAST and k == 0 and n.op_type == "GroupQueryAttention":
@@ -98,7 +100,7 @@ for k in range(STEPS):
         kth = node("Slice", [vals, "kth_starts", "kth_ends", "kth_axes"], [p + "kth"], p + "kth_slice")
         below = node("Less", [lg, kth], [p + "below"], p + "below")
     # Gumbel-max over the logits at or above the k-th largest = sampling from softmax(top-k / T)
-    for nm, val in (("n_starts", [k]), ("n_ends", [k + 1]), ("n_axes", [0])):
+    for nm, val in (("n_starts", [k]), ("n_ends", [k + 1]), ("n_axes", [0 if BATCH == 1 else 1])):
         const(p + nm, np.array(val, dtype=np.int64))
     gum = node("Slice", ["gumbel", p + "n_starts", p + "n_ends", p + "n_axes"], [p + "gum"], p + "noise_row")
     score = node("Add", [lg, gum], [p + "score"], p + "score")
@@ -116,7 +118,7 @@ for k in range(STEPS):
     x = lookup(tok, k + 1)
     rows.append(x)
     for i, name in enumerate(present_names):
-        infos.append(helper.make_tensor_value_info(f"{p}{name}", TensorProto.FLOAT, [1, 8, 2 + k, 128]))
+        infos.append(helper.make_tensor_value_info(f"{p}{name}", TensorProto.FLOAT, [BATCH, 8, 2 + k, 128]))
 
 codes = node("Concat", toks, ["codes"], "cat_codes", axis=1)
 acc = rows[0]
@@ -125,15 +127,15 @@ for i, row in enumerate(rows[1:], 1):
 nodes.append(helper.make_node("Identity", [acc], ["embed_sum"], name="embed_sum"))
 
 graph_inputs = [
-    helper.make_tensor_value_info("hidden", TensorProto.FLOAT, [1, 1, H]),
-    helper.make_tensor_value_info("c0", TensorProto.INT64, [1, 1]),
-    helper.make_tensor_value_info("gumbel", TensorProto.FLOAT, [STEPS, 1, GROUP]),
+    helper.make_tensor_value_info("hidden", TensorProto.FLOAT, [BATCH, 1, H]),
+    helper.make_tensor_value_info("c0", TensorProto.INT64, [BATCH, 1]),
+    helper.make_tensor_value_info("gumbel", TensorProto.FLOAT, [STEPS, 1, GROUP] if BATCH == 1 else [BATCH, STEPS, GROUP]),
 ]
 if not NOPAST:
-    graph_inputs += [helper.make_tensor_value_info(n, TensorProto.FLOAT, [1, 8, 0, 128]) for n in past_names]
+    graph_inputs += [helper.make_tensor_value_info(n, TensorProto.FLOAT, [BATCH, 8, 0, 128]) for n in past_names]
 outputs = [
-    helper.make_tensor_value_info("codes", TensorProto.FLOAT, [1, STEPS]),
-    helper.make_tensor_value_info("embed_sum", TensorProto.FLOAT, [1, 1, H]),
+    helper.make_tensor_value_info("codes", TensorProto.FLOAT, [BATCH, STEPS]),
+    helper.make_tensor_value_info("embed_sum", TensorProto.FLOAT, [BATCH, 1, H]),
 ]
 all_inits = list(g.initializer) + new_inits
 ng = helper.make_graph(nodes, "cp_frame", graph_inputs, outputs, initializer=all_inits, value_info=infos)
