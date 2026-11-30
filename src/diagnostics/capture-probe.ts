@@ -18,13 +18,13 @@ const dir = params.get('dir') ?? 'code_predictor_i8';
 const FRAMES = Number(params.get('frames') ?? 30);
 const WARMUP = 6;
 const BATCH = Number(params.get('batch') ?? 1);
-const LAYERS = 5;
+const LAYERS = Number(params.get('layers') ?? 5);
 const KV_HEADS = 8;
 const HEAD_DIM = 128;
 const WIDTH = 1024;
-const LOGITS = 30720;
-const MAX_LENGTH = 32;
-const STEPS = 15;
+const LOGITS = Number(params.get('logits') ?? 30720);
+const MAX_LENGTH = Number(params.get('maxlen') ?? 32);
+const STEPS = Number(params.get('steps') ?? 15);
 const STORAGE = 0x80;
 const COPY_SRC = 0x4;
 const COPY_DST = 0x8;
@@ -207,7 +207,7 @@ async function run(): Promise<void> {
       }
     }
     summary[name] = +median(times).toFixed(1);
-    log(`${name}: frame (prefill + 14 steps) median ${summary[name]} ms, best ${Math.min(...times).toFixed(1)} ms; prefill ${median(prefills).toFixed(1)} ms, 14 steps ${median(stepTimes).toFixed(1)} ms (${(median(stepTimes) / 14).toFixed(2)} per step)`);
+    log(`${name}: frame (prefill + steps) median ${summary[name]} ms, best ${Math.min(...times).toFixed(1)} ms; prefill ${median(prefills).toFixed(1)} ms, ${STEPS - 1} steps ${median(stepTimes).toFixed(1)} ms (${(median(stepTimes) / (STEPS - 1)).toFixed(2)} per step)`);
   }
   state.results = { captureCreated: true, maxDiff, frameMedianMs: summary };
 }
