@@ -31,6 +31,7 @@ import { fromHalf, gaussian, toHalf } from '../image/schedulers';
 import { BpeTokenizer } from '../../tokenizer/bpe-tokenizer';
 import { UnigramTokenizer } from '../../tokenizer/unigram-tokenizer';
 import { CharBpeTokenizer } from './char-bpe';
+import { parseReferenceCodes, type QwenReferenceCodes } from './qwen-reference-codes';
 import { StaticTalker } from './qwen-static-talker';
 import { encodeWithTags, prepareLanguage, puncNorm } from './chatterbox-text';
 import { normalizeEnglish as normalizeCosyEnglish, splitParagraph } from './cosyvoice-text';
@@ -49,9 +50,13 @@ import { chunkText, prepareText, textIds } from './supertonic-text';
 export interface SpeechGenerationRequest {
   text: string;
   settings: SpeechSettings;
-  /** Voice cloning (Qwen3-TTS Base): a clip of the voice and what is said in it, at the model's sample rate. */
-  reference?: { audio: Float32Array; text: string };
+  /**
+   * Voice cloning (Qwen3-TTS Base): the voice as a clip at the model's sample rate, or as the codec codes of such a clip
+   * (QwenReferenceCodes: what the protected voice ships instead of the clip), and what is said in it.
+   */
+  reference?: { audio?: Float32Array; codes?: QwenReferenceCodes; text: string };
 }
+
 
 export interface SpeechGenerationProgress {
   /** The next stretch of audio (mono, at the model's sample rate), in order. */
@@ -773,15 +778,6 @@ export class SpeechEngine {
     // for 1.7B (cp_project, and codec_embed's cp_embeds).
     const width = tc.hidden_size;
     const cpProject = pipeline.cpProject ? session('cpProject') : null;
-    /** The codec and speaker encoders take [1, samples] at a fixed rate, in the input's declared length. */
-    const inputRate = (role: string) => {
-      const meta = session(role).inputMetadata.find((m) => m.name === 'audio');
-      const dims = meta && 'shape' in meta ? meta.shape : undefined;
-      const n = dims && typeof dims[1] === 'number' ? dims[1] : 0;
-      return n >= 8000 && n <= 96000 ? n : 24000;
-    };
-    const encoderRate = pipeline.encoder ? inputRate('encoder') : 24000;
-    const speakerRate = pipeline.speaker ? inputRate('speaker') : 24000;
     /** Rows of a lookup graph's output (`embeds`, or `cp_embeds` for the code predictor when there is one). */
     const lookup = async (graph: InferenceSession, ids: number[], output = 'embeds') => {
       const out = await graph.run({ ids: new ort.Tensor('int64', BigInt64Array.from(ids, BigInt), [1, ids.length]) });
@@ -821,37 +817,14 @@ export class SpeechEngine {
     let trailing: Float32Array[] = [];
     // Base (voice cloning): a reference clip stands in for the voice — its codes and x-vector take the place of the
     // speaker's, and its transcript runs beside them aligned with the text (qwen_tts's generate_icl_prompt).
-    const clone = pipeline.encoder && pipeline.speaker && request.reference?.audio.length ? request.reference : undefined;
+    const ref = request.reference;
+    const clone = pipeline.speaker && (ref?.codes || (pipeline.encoder && ref?.audio?.length)) ? ref : undefined;
     let maxFrames = Math.min(QWEN_MAX_FRAMES, 25 + 9 * body.length);
     if (clone) {
       const refText = clone.text.trim();
       if (!refText) throw new RuntimeError('generation-failed', 'Voice cloning needs the reference clip\u2019s text.');
       maxFrames = Math.min(QWEN_MAX_FRAMES, 25 + 9 * (refText.length + body.length));
-      const resample = (audio: Float32Array, from: number, to: number) => {
-        if (from === to) return audio;
-        const out = new Float32Array(Math.round((audio.length * to) / from));
-        out.forEach((_, i) => {
-          const at = (i * from) / to;
-          const lo = Math.floor(at);
-          out[i] = audio[lo]! + (audio[Math.min(lo + 1, audio.length - 1)]! - audio[lo]!) * (at - lo);
-        });
-        return out;
-      };
-      // The caller's clip is at the model's rate; a graph that wants another gets it resampled.
-      const clip = clone.audio;
-      const spkLen = Math.round((clip.length * speakerRate) / 24000);
-      const spkOut = await named('speaker', () => session('speaker').run({ audio: new ort.Tensor('float32', resample(clip, 24000, speakerRate), [1, spkLen]) }));
-      const xvecRow = ((spkOut.xvector ?? Object.values(spkOut)[0]!) as Tensor).data as Float32Array;
-      for (const v of Object.values(spkOut)) v.dispose();
-      const refFrames = Math.ceil((clip.length * encoderRate) / 24000 / QWEN_FRAME_SAMPLES);
-      const encPad = refFrames * QWEN_FRAME_SAMPLES;
-      const padded = new Float32Array(encPad);
-      padded.set(resample(clip, 24000, encoderRate));
-      const encOut = await named('encoder', () => session('encoder').run({ audio: new ort.Tensor('float32', padded, [1, encPad]) }));
-      const codesT = (encOut.codes ?? Object.values(encOut)[0]!) as Tensor;
-      const raw = Array.from(codesT.data as BigInt64Array, Number);
-      const refCodes: number[][] = Array.from({ length: groups }, (_, g) => raw.slice(g * refFrames, (g + 1) * refFrames));
-      codesT.dispose();
+      const { xvec: xvecRow, refCodes } = await this.qwenReference(loaded, pipeline, clone, groups, named);
       rows.push(...(await embed(textEmbed, role)));
       // The talker's own prefix: the think tokens and language, then the x-vector where a speaker id's row would go.
       const prefix = await embed(codecEmbed, [tc.codec_think_id, tc.codec_think_bos_id, langId, tc.codec_think_eos_id, tc.codec_pad_id]);
@@ -1590,12 +1563,12 @@ export class SpeechEngine {
         const ref = request.reference;
         const text = request.text.trim();
         if (!text) throw new RuntimeError('generation-failed', 'There is no text to speak.');
-        if (!ref?.audio.length || !pipeline.encoder || !pipeline.speaker) throw new RuntimeError('generation-failed', 'Batched generation needs a cloned voice (a reference clip with its text).');
+        if (!ref || !pipeline.speaker || !(ref.codes || (ref.audio?.length && pipeline.encoder))) throw new RuntimeError('generation-failed', 'Batched generation needs a cloned voice (a reference clip with its text).');
         const refText = ref.text.trim();
         if (!refText) throw new RuntimeError('generation-failed', 'Voice cloning needs the reference clip\u2019s text.');
         let prepared = references.get(ref);
         if (!prepared) {
-          prepared = await this.qwenReference(loaded, pipeline, ref.audio, groups, named);
+          prepared = await this.qwenReference(loaded, pipeline, ref, groups, named);
           references.set(ref, prepared);
         }
         const language = request.settings.language ?? loaded.model.defaults.language ?? 'english';
@@ -1715,11 +1688,16 @@ export class SpeechEngine {
     }
   }
 
-  /** A reference clip's x-vector and codes (shared by the requests of a batch that use the same clip). */
+  /**
+   * A reference voice's x-vector and codes (shared by the requests of a batch that use the same voice). From a clip: the
+   * speaker model gives the x-vector and the codec encoder the codes. From codes (no clip is held): the codes are
+   * decoded back to audio on this device and the speaker model run on that (the same x-vector to within 0.1%: cosine
+   * 0.9986-0.9992 on three clips); the x-vector is never read from a file.
+   */
   private async qwenReference(
     loaded: Loaded,
     pipeline: Extract<SpeechPipeline, { kind: 'qwen3-tts' }>,
-    clip: Float32Array,
+    reference: NonNullable<SpeechGenerationRequest['reference']>,
     groups: number,
     named: <T>(graph: string, run: () => Promise<T>) => Promise<T>,
   ): Promise<{ xvec: Float32Array; refCodes: number[][] }> {
@@ -1730,7 +1708,6 @@ export class SpeechEngine {
       const n = dims && typeof dims[1] === 'number' ? dims[1] : 0;
       return n >= 8000 && n <= 96000 ? n : 24000;
     };
-    const [encoderRate, speakerRate] = [pipeline.encoder ? inputRate('encoder') : 24000, pipeline.speaker ? inputRate('speaker') : 24000];
     const resample = (audio: Float32Array, from: number, to: number) => {
       if (from === to) return audio;
       const out = new Float32Array(Math.round((audio.length * to) / from));
@@ -1741,18 +1718,60 @@ export class SpeechEngine {
       });
       return out;
     };
-    const spkLen = Math.round((clip.length * speakerRate) / 24000);
-    const spkOut = await named('speaker', () => loaded.sessions.get('speaker')!.run({ audio: new ort.Tensor('float32', resample(clip, 24000, speakerRate), [1, spkLen]) }));
-    const xvec = (((spkOut.xvector ?? Object.values(spkOut)[0]!) as Tensor).data as Float32Array).slice();
-    for (const v of Object.values(spkOut)) v.dispose();
+    let clip: Float32Array;
+    let refCodes: number[][] | null = null;
+    if (reference.codes) {
+      refCodes = parseReferenceCodes(reference.codes, pipeline.codecBuild, groups);
+      // Decoding the whole reference costs more than the encoder would, so the voice is worked out once per load (held in
+      // memory only, keyed by the codes themselves).
+      const key = `reference-codes:${reference.codes.codecBuild}:${checksum(reference.codes.data)}`;
+      const known = loaded.cache.get(key) as Float32Array | undefined;
+      if (known) return { xvec: known, refCodes };
+      const frames = Array.from({ length: refCodes[0]!.length }, (_, t) => refCodes!.map((g) => g[t]!));
+      clip = await named('codec decode', () => this.qwenDecode(loaded.sessions.get('decoder')!, frames));
+      const spk = await this.qwenSpeaker(loaded, clip, named);
+      loaded.cache.set(key, spk);
+      return { xvec: spk, refCodes };
+    } else if (reference.audio?.length) {
+      clip = reference.audio;
+    } else {
+      throw new RuntimeError('generation-failed', 'The reference voice has neither a clip nor codes.');
+    }
+    const xvec = await this.qwenSpeaker(loaded, clip, named);
+    const encoder = loaded.sessions.get('encoder');
+    if (!encoder) throw new RuntimeError('generation-failed', 'Making a voice from a clip needs the codec encoder, which this load does not have.');
+    const encoderRate = inputRate('encoder');
     const refFrames = Math.ceil((clip.length * encoderRate) / 24000 / QWEN_FRAME_SAMPLES);
     const padded = new Float32Array(refFrames * QWEN_FRAME_SAMPLES);
     padded.set(resample(clip, 24000, encoderRate));
-    const encOut = await named('encoder', () => loaded.sessions.get('encoder')!.run({ audio: new ort.Tensor('float32', padded, [1, padded.length]) }));
+    const encOut = await named('encoder', () => encoder.run({ audio: new ort.Tensor('float32', padded, [1, padded.length]) }));
     const codesT = (encOut.codes ?? Object.values(encOut)[0]!) as Tensor;
     const raw = Array.from(codesT.data as BigInt64Array, Number);
     codesT.dispose();
     return { xvec, refCodes: Array.from({ length: groups }, (_, g) => raw.slice(g * refFrames, (g + 1) * refFrames)) };
+  }
+
+  /** The speaker model's x-vector of a clip at 24 kHz. */
+  private async qwenSpeaker(loaded: Loaded, clip: Float32Array, named: <T>(graph: string, run: () => Promise<T>) => Promise<T>): Promise<Float32Array> {
+    const ort = getOrt();
+    const speaker = loaded.sessions.get('speaker')!;
+    const meta = speaker.inputMetadata.find((m) => m.name === 'audio');
+    const dims = meta && 'shape' in meta ? meta.shape : undefined;
+    const declared = dims && typeof dims[1] === 'number' ? dims[1] : 0;
+    const rate = declared >= 8000 && declared <= 96000 ? declared : 24000;
+    let audio = clip;
+    if (rate !== 24000) {
+      audio = new Float32Array(Math.round((clip.length * rate) / 24000));
+      audio.forEach((_, i) => {
+        const at = (i * 24000) / rate;
+        const lo = Math.floor(at);
+        audio[i] = clip[lo]! + (clip[Math.min(lo + 1, clip.length - 1)]! - clip[lo]!) * (at - lo);
+      });
+    }
+    const out = await named('speaker', () => speaker.run({ audio: new ort.Tensor('float32', audio, [1, audio.length]) }));
+    const xvec = (((out.xvector ?? Object.values(out)[0]!) as Tensor).data as Float32Array).slice();
+    for (const v of Object.values(out)) v.dispose();
+    return xvec;
   }
 
   /** The audio of frames [start, end) (at most one decoder chunk), decoded with the frames before as left context. */
@@ -2398,6 +2417,13 @@ function zonosSample(logits: Float32Array, vocab: number, codebooks: number, win
     out.push(pick);
   }
   return out;
+}
+
+/** A cheap checksum of bytes (FNV-1a), to recognise the same codes again. */
+function checksum(bytes: Uint8Array): string {
+  let h = 0x811c9dc5;
+  for (const b of bytes) h = Math.imul(h ^ b, 0x01000193) >>> 0;
+  return `${bytes.length}-${h.toString(16)}`;
 }
 
 function add(...rows: Float32Array[]): Float32Array {

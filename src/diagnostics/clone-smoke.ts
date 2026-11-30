@@ -41,9 +41,18 @@ async function referenceAudio(url: string): Promise<Float32Array> {
 
 async function run(): Promise<void> {
   const base = `/__models/refs/local/${refName}`;
-  const [audio, transcript] = await Promise.all([referenceAudio(`${base}.wav`), fetch(`${base}.txt`).then((r) => r.text())]);
-  const refText = transcript.trim();
-  log(`reference ${refName}: ${(audio.length / SAMPLE_RATE).toFixed(1)} s, "${refText.slice(0, 60)}…"`);
+  const refText = (await fetch(`${base}.txt`).then((r) => r.text())).trim();
+  // ?codes=1: the voice as reference codes (<ref>.codes.bin + <ref>.codes.json, made by ref-codes.html), no clip.
+  let reference: { audio?: Float32Array; codes?: { codecBuild: string; frames: number; data: Uint8Array }; text: string };
+  if (params.get('codes') === '1') {
+    const meta = (await fetch(`${base}.codes.json`).then((r) => r.json())) as { codecBuild: string; frames: number };
+    reference = { codes: { ...meta, data: new Uint8Array(await (await fetch(`${base}.codes.bin`)).arrayBuffer()) }, text: refText };
+    log(`reference ${refName} as codes: ${meta.frames} frames, build ${meta.codecBuild}, no clip`);
+  } else {
+    const audio = await referenceAudio(`${base}.wav`);
+    reference = { audio, text: refText };
+    log(`reference ${refName}: ${(audio.length / SAMPLE_RATE).toFixed(1)} s, "${refText.slice(0, 60)}…"`);
+  }
   const client = getRuntimeClient();
   const loadStart = performance.now();
   const loaded = await client.load(MODEL_ID);
@@ -55,7 +64,7 @@ async function run(): Promise<void> {
         language: params.get('lang') ?? 'english',
         ...(params.has('temp') && { temperature: Number(params.get('temp')) }),
         ...(params.has('topk') && { topK: Number(params.get('topk')) }),
-      }, reference: { audio, text: refText } },
+      }, reference },
     (p) => pieces.push(p.audio),
   );
   const r = await handle.result;

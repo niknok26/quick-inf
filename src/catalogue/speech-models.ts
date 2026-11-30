@@ -221,6 +221,8 @@ export type SpeechPipeline =
       /** The talker computes in float32 (float32 inputs and cache; float16 overflowed into babble now and then). */
       talkerFloat32?: boolean;
       decoder: SpeechGraph;
+      /** The codec build that reference codes must come from (the Qwen3-TTS tokenizer's encoder: its file's hash). */
+      codecBuild?: string;
       /** Base (voice cloning): the codec's encoder — 24 kHz audio [1, samples] → codes [1, 16, frames]. */
       encoder?: SpeechGraph;
       /** Base: the speaker encoder — 24 kHz audio [1, samples] → the x-vector row [1, hidden_size]. */
@@ -1081,6 +1083,7 @@ const ALL_SPEECH_MODELS: readonly SpeechModelSpec[] = [
       codecEmbed: { graph: file('codec_embed_q4.onnx', 64881305, '42d5a29002ebb9afa197de2526871c262de67a308ef4e136005562e6b4359616') },
       cpProject: { graph: file('cp_project_q4.onnx', 1315139, '45f82efcf8de526969dfb7351e6603469efdf2d56038c2a8fa642c5ae3ca1277') },
       decoder: { graph: file('tok_decoder_q4c8.onnx', 129800340, '1100c403c758e52992fe922f13fae1763a3ef2860d598e0072a5d5590504b4c2') },
+      codecBuild: 'qwen3-tts-tokenizer-12hz:31f42c9acaf2',
       encoder: { graph: file('tok_encoder_q4.onnx', 95037548, '31f42c9acaf25552718be611d402092944c80b527bc972593b3231cec9829af0') },
       speaker: { graph: file('speaker.onnx', 52640129, '62db629fbe3753ee18e27bdca9bb402012f5673f8b61f1e66a5b20d30e9be410') },
       talkerFloat32: true,
@@ -1120,6 +1123,7 @@ const ALL_SPEECH_MODELS: readonly SpeechModelSpec[] = [
       textEmbed: { graph: file('text_embed_latin_q4.onnx', 64341976, '7cd45f953f00bbed65667f7f16bb15267cdb91bd33c811ef42200ca9b76e65b6') },
       codecEmbed: { graph: file('codec_embed_q4.onnx', 21627240, 'e837468ed5aadc73e5ec0f7a3437f15fe137aac70ecc3a5c265300e93856e4b4') },
       decoder: { graph: file('tok_decoder_q4c8.onnx', 129800340, '1100c403c758e52992fe922f13fae1763a3ef2860d598e0072a5d5590504b4c2') },
+      codecBuild: 'qwen3-tts-tokenizer-12hz:31f42c9acaf2',
       encoder: { graph: file('tok_encoder_q4.onnx', 95037548, '31f42c9acaf25552718be611d402092944c80b527bc972593b3231cec9829af0') },
       speaker: { graph: file('speaker_q4.onnx', 6741209, '9abd973a3447fd49905814a193a48e4eb92791a6f83fec423079a110ce13cad4') },
       talkerFloat32: true,

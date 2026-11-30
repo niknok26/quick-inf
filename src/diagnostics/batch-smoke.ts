@@ -44,8 +44,15 @@ async function referenceAudio(url: string): Promise<Float32Array> {
 
 async function run(): Promise<void> {
   const base = `/__models/refs/local/${refName}`;
-  const [audio, transcript] = await Promise.all([referenceAudio(`${base}.wav`), fetch(`${base}.txt`).then((r) => r.text())]);
-  const reference = { audio, text: transcript.trim() };
+  const refText = (await fetch(`${base}.txt`).then((r) => r.text())).trim();
+  // ?codes=1: the voice as reference codes (see clone-smoke.ts), no clip.
+  let reference: { audio?: Float32Array; codes?: { codecBuild: string; frames: number; data: Uint8Array }; text: string };
+  if (params.get('codes') === '1') {
+    const meta = (await fetch(`${base}.codes.json`).then((r) => r.json())) as { codecBuild: string; frames: number };
+    reference = { codes: { ...meta, data: new Uint8Array(await (await fetch(`${base}.codes.bin`)).arrayBuffer()) }, text: refText };
+  } else {
+    reference = { audio: await referenceAudio(`${base}.wav`), text: refText };
+  }
   const client = getRuntimeClient();
   const t0 = performance.now();
   const loaded = await client.load(MODEL_ID, { batch: true });
