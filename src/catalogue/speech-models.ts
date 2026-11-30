@@ -1089,13 +1089,13 @@ const ALL_SPEECH_MODELS: readonly SpeechModelSpec[] = [
     summary: 'Qwen3-TTS voice cloning: a reference clip of the voice in place of a built-in speaker.',
     license: APACHE_2,
     source: { host: 'huggingface', repo: 'Qwen/Qwen3-TTS-12Hz-0.6B-Base', revision: 'local' },
-    precision: 'q8', // the talker and the code predictor are int8 (int4 gave wrong results on a phone GPU); the lookup tables and codec are int4
+    precision: 'q8', // the talker and the code predictor are int8 (int4 gave wrong results on a phone GPU); the lookup tables and codec are int4; the text vocabulary is cut to Latin letters, punctuation and byte tokens (same ids and embeddings for such text; other scripts are spelled as bytes)
     sampleRate: 24000,
     voices: [],
     languages: QWEN_LANGUAGES,
     pipeline: {
       kind: 'qwen3-tts',
-      tokenizer: file('tokenizer.json', 11423986, '09267689b8362020b9763b65dd5be7e086b31e28d72e02837a9e781de9a91bc7'),
+      tokenizer: file('tokenizer_latin.json', 3128674, '8b276677d5b615f6904eab012812b07f8bbcfa5d36b9a489edba4fe5ff875ad4'),
       config: file('config.json', 4494, '2e714c787c8edb98b05432685cddb634add2de4d4e645f653d68251ef72ba011'),
       talker: {
         graph: file('talker/model.onnx', 232783, 'd890b911ee748b371fab8aa04444e35cd37ad6e62374cfe67010020b55db3044'),
@@ -1105,7 +1105,7 @@ const ALL_SPEECH_MODELS: readonly SpeechModelSpec[] = [
         graph: file('code_predictor/frame.onnx', 22003883, '6bc6298595dd15195a7eb83e0eec8b1b0f62c627eb5b453fa40bcfcdfab771c9'),
         data: [file('code_predictor/model.onnx.data', 157467648, '78b51949a5ef42945423e326725e1deaafd023a85f07cfb9e62eee4cae60ef62')],
       },
-      textEmbed: { graph: file('text_embed_q4.onnx', 97239399, '0d69cc0dfb8868a0c6df24f96539a04da3953eff527e82333b9a68844eafe4a5') },
+      textEmbed: { graph: file('text_embed_latin_q4.onnx', 64334936, 'ef14428dac601142f4ac4e448f8d37acddb0db774eb928a8aee69c7395ffc156') },
       codecEmbed: { graph: file('codec_embed_q4.onnx', 21627240, 'e837468ed5aadc73e5ec0f7a3437f15fe137aac70ecc3a5c265300e93856e4b4') },
       decoder: { graph: file('tok_decoder_q4c8.onnx', 129800340, '1100c403c758e52992fe922f13fae1763a3ef2860d598e0072a5d5590504b4c2') },
       encoder: { graph: file('tok_encoder_q4.onnx', 95037548, '31f42c9acaf25552718be611d402092944c80b527bc972593b3231cec9829af0') },
