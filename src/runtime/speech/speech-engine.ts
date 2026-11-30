@@ -2480,7 +2480,7 @@ const QWEN_HEAD_DIM = 128;
 /** Frames at most per run (the checkpoints' max_new_tokens), samples per frame, and the decoder's chunking. */
 const QWEN_MAX_FRAMES = 8192;
 const QWEN_FRAME_SAMPLES = 1920;
-const QWEN_DECODE_CHUNK = 300;
+const QWEN_DECODE_CHUNK = 100;
 const QWEN_DECODE_CONTEXT = 25;
 /** Batched generation: positions per stream slot (the talker's cache is float32: ~229 KB per position per stream), and frames per partial audio hand-out. */
 const QWEN_BATCH_POSITIONS = 640;
