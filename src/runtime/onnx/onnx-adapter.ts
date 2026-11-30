@@ -1576,7 +1576,7 @@ const WEIGHTS_FILE = 'weights.bin';
  * export already keeps outside the graph are mounted under their own names, and
  * read the same way.
  */
-function modelInput(
+export function modelInput(
   graph: Uint8Array<ArrayBuffer> | ByteSource,
   externalData: Record<string, Uint8Array<ArrayBuffer> | ByteSource> = {},
   options: Omit<RewriteOptions, 'externalData' | 'quantizeOutput'> & { quantizeOutput?: 0 | 4 | 8 } = {},

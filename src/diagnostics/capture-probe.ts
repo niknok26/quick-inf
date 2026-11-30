@@ -1,326 +1,219 @@
-// Graph-capture probe for the per-step code-predictor builder graph.
-// Loads the int8 builder graph, creates two sessions (uncaptured and captured),
-// runs STEPS steps each, measures per-step timing, and checks logits parity.
+// Development probe: does ONNX Runtime WebGPU graph capture speed up the Qwen3-TTS code predictor's per-step graph?
+// The int8 builder graph (5 layers, 71 nodes) is rewired the way the chat models' static cache is (GroupQueryAttention
+// takes its lengths from GPU inputs; the mask's CPU-side shape arithmetic goes: staticAttentionInputs), then a frame is
+// run as the engine would: a 2-position prefill (uncaptured) and 14 single-position steps, with KV buffers shared by
+// past and present, in four ways (uncaptured / captured session, logits read back each step / only a final fence).
 //
-//   /capture-probe.html?model=Qwen__Qwen3-TTS-12Hz-0.6B-Base&kv=32&steps=15&runs=3
+//   /capture-probe.html?model=Qwen__Qwen3-TTS-12Hz-0.6B-Base&frames=30[&dir=code_predictor_i8]
 // Results in `window.__bench`.
 
-import { getGpuDevice } from '../device/gpu';
+import { getGpuAdapter, getGpuDevice } from '../device/gpu';
+import { bytesSource, staticAttentionInputs, SEQLENS_INPUT, TOTAL_LENGTH_INPUT } from '../runtime/onnx/external-weights';
+import { modelInput } from '../runtime/onnx/onnx-adapter';
 import { loadOrt } from '../runtime/onnx/ort-env';
-import { bytesSource } from '../runtime/onnx/external-weights';
 
 const params = new URLSearchParams(location.search);
 const repo = params.get('model') ?? 'Qwen__Qwen3-TTS-12Hz-0.6B-Base';
-const STEPS = Number(params.get('steps') ?? 15);
-const KV_LEN = Number(params.get('kv') ?? 32);
-const HEAD_DIM = 128;
-const KV_HEADS = 8;
+const dir = params.get('dir') ?? 'code_predictor_i8';
+const FRAMES = Number(params.get('frames') ?? 30);
+const WARMUP = 6;
 const LAYERS = 5;
+const KV_HEADS = 8;
+const HEAD_DIM = 128;
 const WIDTH = 1024;
-const BASE_RUNS = Number(params.get('runs') ?? 3);
-const WARMUP = 5;
+const LOGITS = 30720;
+const MAX_LENGTH = 32;
+const STEPS = 15;
+const STORAGE = 0x80;
+const COPY_SRC = 0x4;
+const COPY_DST = 0x8;
 
 const state: { done: boolean; error?: string; log: string[]; results: Record<string, unknown> } = { done: false, log: [], results: {} };
 (window as unknown as { __bench: typeof state }).__bench = state;
 const out = document.getElementById('out')!;
-const log = (line: string) => { state.log.push(line); out.textContent += line + '\n'; };
-
+const log = (line: string) => {
+  state.log.push(line);
+  out.textContent += line + '\n';
+};
 const fetchBytes = async (url: string) => {
   const response = await fetch(url);
   if (!response.ok) throw new Error(`${url}: ${response.status}`);
   return new Uint8Array(await response.arrayBuffer());
 };
-
 const median = (xs: number[]) => [...xs].sort((a, b) => a - b)[Math.floor(xs.length / 2)]!;
-
-let seed = 987654321;
+let seed = 12345;
 const random = () => (seed = (seed * 1664525 + 1013904223) >>> 0) / 2 ** 32;
 
 async function run(): Promise<void> {
   const ort = await loadOrt();
+  type Tensor = InstanceType<typeof ort.Tensor>;
+  type Session = Awaited<ReturnType<typeof ort.InferenceSession.create>>;
   const device = await getGpuDevice();
-  if (!device) {
-    state.error = 'No WebGPU device available';
-    log('error: no WebGPU device');
-    state.done = true;
-    return;
-  }
+  const adapter = await getGpuAdapter();
+  if (adapter) ort.env.webgpu.adapter = adapter;
+  const base = `/__models/${repo}/local/${dir}`;
+  const [graphBytes, dataBytes] = await Promise.all([fetchBytes(`${base}/model.onnx`), fetchBytes(`${base}/model.onnx.data`)]);
+  const input = modelInput(bytesSource(graphBytes), { 'model.onnx.data': bytesSource(dataBytes) });
+  const read = (location: string, offset: number, length: number) => input.sources[location]?.read(offset, length) ?? null;
+  const rewired = staticAttentionInputs(input.bytes, read);
+  if (!rewired) throw new Error('staticAttentionInputs: not a static-cache graph');
+  log(`graph rewired for static attention (${input.bytes.length} -> ${rewired.graph.length} bytes, rotary tables: ${rewired.rotaryFrequencies ? 'as inputs' : 'in the graph'})`);
 
-  const base = `/__models/${repo}/local`;
-  log(`loading graph from ${base}/code_predictor_i8/model.onnx ...`);
-
-  const [graph, data] = await Promise.all([
-    fetchBytes(`${base}/code_predictor_i8/model.onnx`),
-    fetchBytes(`${base}/code_predictor_i8/model.onnx.data`),
-  ]);
-
-  // Use modelInput-style externalData: array of { path, data }
-  const extData = [{ path: 'model.onnx.data', data: bytesSource(data) }];
-
-  // --- Create UNCAPTURED session ---
-  log('creating uncaptured session ...');
-  let uncapturedSession: ReturnType<typeof ort.InferenceSession.create> | null = null;
+  const options = (capture: boolean) => ({
+    externalData: input.externalData,
+    executionProviders: [
+      { name: 'webgpu', device, storageBufferCacheMode: 'lazyRelease', qiOptions: { maxNumPendingDispatches: '256', ...(capture && { enableGraphCapture: '1', enableInt64: '1' }) } },
+    ],
+    preferredOutputLocation: 'gpu-buffer' as const,
+    graphOptimizationLevel: 'all' as const,
+    enableCpuMemArena: false,
+  });
+  const plain: Session = await ort.InferenceSession.create(rewired.graph, options(false) as never);
+  log(`uncaptured session ready; inputs: ${plain.inputNames.join(', ')}`);
+  let captured: Session;
   try {
-    uncapturedSession = await ort.InferenceSession.create(graph, {
-      externalData: extData,
-      executionProviders: [{ name: 'webgpu', device, storageBufferCacheMode: 'bucket' }],
-      graphOptimizationLevel: 'all',
-      enableCpuMemArena: false,
-    });
-    log('uncaptured session created OK');
+    captured = await ort.InferenceSession.create(rewired.graph, options(true) as never);
+    log('captured session created (graph capture accepted)');
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    log(`uncaptured session failed: ${msg}`);
-    state.error = `Uncaptured session creation failed: ${msg}`;
-    state.done = true;
+    log(`captured session FAILED: ${err instanceof Error ? err.message : String(err)}`);
+    state.results = { captureCreated: false, error: String(err) };
     return;
   }
 
-  // --- Create CAPTURED session ---
-  log('creating captured session (enableGraphCapture) ...');
-  let capturedSession: ReturnType<typeof ort.InferenceSession.create> | null = null;
-  let captureError: string | null = null;
-  try {
-    capturedSession = await ort.InferenceSession.create(graph, {
-      externalData: extData,
-      executionProviders: [{
-        name: 'webgpu',
-        device,
-        storageBufferCacheMode: 'bucket',
-        qiOptions: { maxNumPendingDispatches: '256', enableGraphCapture: '1', enableInt64: '1' },
-      }],
-      graphOptimizationLevel: 'all',
-      enableCpuMemArena: false,
-    });
-    log('captured session created OK');
-  } catch (err) {
-    captureError = err instanceof Error ? err.message : String(err);
-    log(`captured session FAILED: ${captureError}`);
+  interface Store {
+    kv: Tensor[];
+    kvNames: string[];
+    presentNames: string[];
+    mask: Tensor;
+    seqlens: Tensor;
+    total: Tensor;
+    embeds: Tensor;
+    logits: Tensor;
   }
-
-  if (!capturedSession && !uncapturedSession) {
-    state.error = 'Both sessions failed';
-    state.done = true;
-    return;
-  }
-
-  // --- Helper: create empty past tensor ---
-  const emptyPast = (): ort.Tensor =>
-    new ort.Tensor('float32', new Float32Array(0), [1, KV_HEADS, 0, HEAD_DIM]);
-
-  // --- Helper: prepare inputs for a step ---
-  function makeFeeds(hidden: Float32Array, totalLen: number, pastKv: Record<string, ort.Tensor> | undefined): Record<string, ort.Tensor> {
-    const feeds: Record<string, ort.Tensor> = {
-      inputs_embeds: new ort.Tensor('float32', hidden, [1, 1, WIDTH]),
-      attention_mask: new ort.Tensor('int64', new BigInt64Array(totalLen).fill(1n), [1, totalLen]),
-    };
-    if (pastKv) {
-      Object.assign(feeds, pastKv);
-    } else {
-      for (let i = 0; i < LAYERS; i++) {
-        feeds[`past_key_values.${i}.key`] = emptyPast();
-        feeds[`past_key_values.${i}.value`] = emptyPast();
-      }
-    }
-    return feeds;
-  }
-
-  // --- Helper: extract present tensors from outputs ---
-  function extractPresent(outputs: Record<string, unknown>): Record<string, ort.Tensor> {
-    const present: Record<string, ort.Tensor> = {};
-    for (let i = 0; i < LAYERS; i++) {
-      for (const side of ['key', 'value'] as const) {
-        const name = `present.${i}.${side}`;
-        present[name] = outputs[name] as ort.Tensor;
-      }
-    }
-    return present;
-  }
-
-  // --- Correctness check: single step ---
-  log('correctness check (single-step logits)...');
-  const trialHidden = Float32Array.from({ length: WIDTH }, () => (random() - 0.5) * 2);
-
-  const uncF1 = makeFeeds(trialHidden, 1, undefined);
-  const uncR1 = await uncapturedSession.run!(uncF1);
-  const uncLogits = new Float32Array((uncR1['logits'] as ort.Tensor).data as ArrayBuffer);
-
-  let maxDiff = 0;
-  if (capturedSession) {
-    const capF1 = makeFeeds(trialHidden, 1, undefined);
-    const capR1 = await capturedSession.run!(capF1, { runOptions: { runId: 'cap-test' } });
-    const capLogits = new Float32Array((capR1['logits'] as ort.Tensor).data as ArrayBuffer);
-    for (let i = 0; i < uncLogits.length; i++) {
-      const d = Math.abs(uncLogits[i] - capLogits[i]);
-      if (d > maxDiff) maxDiff = d;
-    }
-    log(`single-step logits: uncaptured[${uncLogits.length}] vs captured[${capLogits.length}], max |diff| = ${maxDiff.toExponential(4)}`);
-    (capR1['logits'] as ort.Tensor)?.dispose();
-    for (const k of Object.keys(capR1)) {
-      if (k.startsWith('present.')) (capR1[k] as ort.Tensor)?.dispose();
-    }
-  } else {
-    log('no captured session — skipping single-step correctness');
-  }
-
-  // Dispose uncaptured resources
-  (uncR1['logits'] as ort.Tensor)?.dispose();
-  (uncR1['hidden_states'] as ort.Tensor)?.dispose();
-  for (const k of Object.keys(uncR1)) {
-    if (k.startsWith('present.')) (uncR1[k] as ort.Tensor)?.dispose();
-  }
-
-  // --- Multi-step correctness: 15 steps ---
-  log('multi-step correctness (15 steps)...');
-  let multiMaxDiff = 0;
-  const stepDiffs: [number, number][] = [];
-
-  let totalLength = 0;
-  let pastKU: Record<string, ort.Tensor> | null = null;
-
-  for (let step = 0; step < STEPS; step++) {
-    totalLength++;
-    const hidden = Float32Array.from({ length: WIDTH }, () => (random() - 0.5) * 2);
-
-    const uncF = makeFeeds(hidden, totalLength, pastKU || undefined);
-    const uncR = await uncapturedSession.run!(uncF);
-    const uncL = new Float32Array((uncR['logits'] as ort.Tensor).data as ArrayBuffer);
-
-    if (capturedSession) {
-      const capF = makeFeeds(hidden, totalLength, pastKU || undefined);
-      const capR = await capturedSession.run!(capF, { runOptions: { runId: `step-${step}` } });
-      const capL = new Float32Array((capR['logits'] as ort.Tensor).data as ArrayBuffer);
-      const diff = Math.max(...Array.from(uncL).map((v, i) => Math.abs(v - capL[i]!)));
-      stepDiffs.push([step, diff]);
-      if (diff > multiMaxDiff) multiMaxDiff = diff;
-      (capR['logits'] as ort.Tensor)?.dispose();
-      for (const k of Object.keys(capR)) {
-        if (k.startsWith('present.')) (capR[k] as ort.Tensor)?.dispose();
-      }
-    }
-
-    // Update past with present from uncaptured run
-    if (pastKU) {
-      for (const k of Object.keys(pastKU)) pastKU[k].dispose();
-    }
-    pastKU = extractPresent(uncR);
-    (uncR['logits'] as ort.Tensor)?.dispose();
-    (uncR['hidden_states'] as ort.Tensor)?.dispose();
-    for (const k of Object.keys(uncR)) {
-      if (!k.startsWith('present.')) (uncR[k] as ort.Tensor)?.dispose();
-    }
-  }
-
-  log(`multi-step max |diff| after ${STEPS} steps: ${multiMaxDiff.toExponential(4)}`);
-  if (pastKU) {
-    for (const v of Object.values(pastKU)) v.dispose();
-  }
-
-  // --- Timing measurement ---
-  log('timing measurement...');
-
-  // Warmup
-  for (let w = 0; w < WARMUP; w++) {
-    const h = Float32Array.from({ length: WIDTH }, () => (random() - 0.5) * 2);
-    await uncapturedSession.run!(makeFeeds(h, 1, undefined));
-    if (capturedSession) {
-      await capturedSession.run!(makeFeeds(h, 1, undefined), { runOptions: { runId: `warmup-${w}` } });
-    }
-  }
-
-  const uncTimes: number[] = [];
-  const capTimes: number[] = [];
-  const uncPerStep: number[] = [];
-  const capPerStep: number[] = [];
-
-  for (let run = 0; run < BASE_RUNS; run++) {
-    // Uncaptured: 15 steps with readback each step
-    let t0 = performance.now();
-    let totalLenU = 0;
-    let pastKU2: Record<string, ort.Tensor> | null = null;
-    for (let s = 0; s < STEPS; s++) {
-      totalLenU++;
-      const h = Float32Array.from({ length: WIDTH }, () => (random() - 0.5) * 2);
-      const f = makeFeeds(h, totalLenU, pastKU2 || undefined);
-      const r = await uncapturedSession.run!(f);
-      const l = new Float32Array((r['logits'] as ort.Tensor).data as ArrayBuffer);
-      (r['logits'] as ort.Tensor).dispose();
-      (r['hidden_states'] as ort.Tensor)?.dispose();
-      const present = extractPresent(r);
-      for (const p of Object.values(present)) p.dispose();
-      if (pastKU2) {
-        for (const k of Object.keys(pastKU2)) pastKU2[k].dispose();
-      }
-      pastKU2 = present;
-    }
-    const uncElapsed = performance.now() - t0;
-    uncTimes.push(uncElapsed);
-    uncPerStep.push(uncElapsed / STEPS);
-    log(`run ${run}: uncaptured ${STEPS} steps = ${uncElapsed.toFixed(1)} ms (${(uncElapsed / STEPS).toFixed(2)} ms/step)`);
-    if (pastKU2) {
-      for (const v of Object.values(pastKU2)) v.dispose();
-    }
-
-    // Captured: 15 steps, NO readback until the end
-    t0 = performance.now();
-    let totalLenC = 0;
-    let pastKC2: Record<string, ort.Tensor> | null = null;
-    for (let s = 0; s < STEPS; s++) {
-      totalLenC++;
-      const h = Float32Array.from({ length: WIDTH }, () => (random() - 0.5) * 2);
-      const f = makeFeeds(h, totalLenC, pastKC2 || undefined);
-      const r = await capturedSession!.run!(f, { runOptions: { runId: `measure-${run}-${s}` } });
-      (r['logits'] as ort.Tensor)?.dispose();
-      (r['hidden_states'] as ort.Tensor)?.dispose();
-      const present = extractPresent(r);
-      for (const p of Object.values(present)) p.dispose();
-      if (pastKC2) {
-        for (const k of Object.keys(pastKC2)) pastKC2[k].dispose();
-      }
-      pastKC2 = present;
-    }
-    await device.queue.onSubmittedWorkDone();
-    const capElapsed = performance.now() - t0;
-    capTimes.push(capElapsed);
-    capPerStep.push(capElapsed / STEPS);
-    log(`run ${run}: captured ${STEPS} steps (no readback) = ${capElapsed.toFixed(1)} ms (${(capElapsed / STEPS).toFixed(2)} ms/step)`);
-    if (pastKC2) {
-      for (const v of Object.values(pastKC2)) v.dispose();
-    }
-  }
-
-  // --- Summary ---
-  const summary = {
-    captureOk: capturedSession !== null,
-    captureError: captureError,
-    singleStepMaxDiff: maxDiff,
-    multiStepMaxDiff: multiMaxDiff,
-    uncapturedMs: uncTimes.map(t => +t.toFixed(1)),
-    capturedMs: capTimes.map(t => +t.toFixed(1)),
-    uncapturedMedianMs: +median(uncTimes).toFixed(1),
-    capturedMedianMs: +median(capTimes).toFixed(1),
-    uncapturedBestMs: +Math.min(...uncTimes).toFixed(1),
-    capturedBestMs: +Math.min(...capTimes).toFixed(1),
-    uncapturedPerStepMedianMs: +median(uncPerStep).toFixed(2),
-    capturedPerStepMedianMs: +median(capPerStep).toFixed(2),
-    steps: STEPS,
-    kvLen: KV_LEN,
-    runs: BASE_RUNS,
+  const buffer = (dataType: 'float32' | 'int64' | 'int32', dims: number[]) => {
+    const bytes = dims.reduce((a, b) => a * b, 1) * (dataType === 'int64' ? 8 : 4);
+    const gpuBuffer = device.createBuffer({ size: Math.max(16, Math.ceil(bytes / 16) * 16), usage: STORAGE | COPY_SRC | COPY_DST });
+    return ort.Tensor.fromGpuBuffer(gpuBuffer, { dataType, dims, dispose: () => gpuBuffer.destroy() });
   };
-  state.results = summary;
-  log('=== SUMMARY ===');
-  log(`graph capture: ${summary.captureOk ? 'YES' : 'NO'}`);
-  if (captureError) log(`capture error: ${captureError}`);
-  log(`single-step max |logit diff|: ${maxDiff.toExponential(4)}`);
-  log(`multi-step max |logit diff| (${STEPS} steps): ${multiMaxDiff.toExponential(4)}`);
-  log(`uncaptured ${STEPS}-step median: ${summary.uncapturedMedianMs} ms, best: ${summary.uncapturedBestMs} ms`);
-  log(`captured ${STEPS}-step median: ${summary.capturedMedianMs} ms, best: ${summary.capturedBestMs} ms`);
-  log(`per-step median: uncaptured ${summary.uncapturedPerStepMedianMs} ms, captured ${summary.capturedPerStepMedianMs} ms`);
-  state.done = true;
+  /** Reads a static GPU tensor (they have no downloader of their own) through a staging buffer. */
+  const download = async (tensor: Tensor): Promise<Float32Array> => {
+    const source = tensor.gpuBuffer as GPUBuffer;
+    const staging = device.createBuffer({ size: source.size, usage: 0x1 | COPY_DST });
+    const encoder = device.createCommandEncoder();
+    encoder.copyBufferToBuffer(source, 0, staging, 0, source.size);
+    device.queue.submit([encoder.finish()]);
+    await staging.mapAsync(1);
+    const data = new Float32Array(staging.getMappedRange().slice(0));
+    staging.destroy();
+    return data.subarray(0, LOGITS);
+  };
+  const makeStore = (): Store => {
+    const names = Array.from({ length: LAYERS }, (_, i) => [`${i}.key`, `${i}.value`]).flat();
+    const mask = buffer('int64', [1, MAX_LENGTH]);
+    device.queue.writeBuffer(mask.gpuBuffer as GPUBuffer, 0, new BigInt64Array(MAX_LENGTH).fill(1n));
+    return {
+      kv: names.map(() => buffer('float32', [1, KV_HEADS, MAX_LENGTH, HEAD_DIM])),
+      kvNames: names.map((n) => `past_key_values.${n}`),
+      presentNames: names.map((n) => `present.${n}`),
+      mask,
+      seqlens: buffer('int32', [1]),
+      total: buffer('int32', []),
+      embeds: buffer('float32', [1, 1, WIDTH]),
+      logits: buffer('float32', [1, 1, LOGITS]),
+    };
+  };
+  const writeLengths = (s: Store, total: number) => {
+    device.queue.writeBuffer(s.seqlens.gpuBuffer as GPUBuffer, 0, Int32Array.of(total - 1));
+    device.queue.writeBuffer(s.total.gpuBuffer as GPUBuffer, 0, Int32Array.of(total));
+  };
+  const kvFeeds = (s: Store) => {
+    const feeds: Record<string, Tensor> = {};
+    s.kvNames.forEach((n, i) => (feeds[n] = s.kv[i]!));
+    const fetches: Record<string, Tensor | null> = {};
+    s.presentNames.forEach((n, i) => (fetches[n] = s.kv[i]!));
+    return { feeds, fetches };
+  };
+  const inputsOf = () => Array.from({ length: STEPS + 1 }, () => Float32Array.from({ length: WIDTH }, () => (random() - 0.5) * 2));
+
+  const split = { prefill: 0, steps: 0 };
+  /** One frame: a 2-position prefill, then 14 single steps. `capture`: replay the recorded graph; `readback`: read each step's logits. */
+  async function frame(session: Session, s: Store, rows: Float32Array[], capture: boolean, readback: boolean): Promise<Float32Array> {
+    const frameStart = performance.now();
+    const { feeds, fetches } = kvFeeds(s);
+    writeLengths(s, 2);
+    const pre = new Float32Array(2 * WIDTH);
+    pre.set(rows[0]!, 0);
+    pre.set(rows[1]!, WIDTH);
+    const prefill = await session.run(
+      { attention_mask: s.mask, inputs_embeds: new ort.Tensor('float32', pre, [1, 2, WIDTH]), [SEQLENS_INPUT]: s.seqlens, [TOTAL_LENGTH_INPUT]: s.total, ...feeds },
+      { ...fetches, logits: null },
+      capture ? { extra: { gpu_graph_id: '-1' } } : undefined,
+    );
+    let last: Float32Array = new Float32Array(0);
+    split.prefill = performance.now() - frameStart;
+    const stepsStart = performance.now();
+    if (readback) last = Float32Array.from((await prefill.logits!.getData()) as Float32Array);
+    if (prefill.logits!.location === 'gpu-buffer') prefill.logits!.dispose();
+    for (let j = 0; j < STEPS - 1; j++) {
+      writeLengths(s, 3 + j);
+      device.queue.writeBuffer(s.embeds.gpuBuffer as GPUBuffer, 0, rows[2 + j]!);
+      await session.run(
+        { attention_mask: s.mask, inputs_embeds: s.embeds, [SEQLENS_INPUT]: s.seqlens, [TOTAL_LENGTH_INPUT]: s.total, ...feeds },
+        { ...fetches, logits: s.logits },
+        capture ? { extra: { gpu_graph_id: '0' } } : undefined,
+      );
+      if (readback) last = await download(s.logits);
+    }
+    if (!readback) await device.queue.onSubmittedWorkDone();
+    split.steps = performance.now() - stepsStart;
+    return last;
+  }
+
+  const sPlain = makeStore();
+  const sCap = makeStore();
+  let maxDiff = 0;
+  for (let t = 0; t < 4; t++) {
+    const rows = inputsOf();
+    const a = await frame(plain, sPlain, rows, false, true);
+    const b = await frame(captured, sCap, rows, true, true);
+    let d = 0;
+    for (let i = 0; i < a.length; i++) d = Math.max(d, Math.abs(a[i]! - b[i]!));
+    log(`parity frame ${t}: last-step logits max |diff| ${d.toExponential(2)} (n ${a.length}, finite ${a.every(Number.isFinite)})`);
+    maxDiff = Math.max(maxDiff, d);
+  }
+
+  const modes: [string, Session, Store, boolean, boolean][] = [
+    ['uncaptured, readback each step', plain, sPlain, false, true],
+    ['uncaptured, no readback', plain, sPlain, false, false],
+    ['captured, readback each step', captured, sCap, true, true],
+    ['captured, no readback', captured, sCap, true, false],
+  ];
+  const summary: Record<string, number> = {};
+  for (const [name, session, store, capture, readback] of modes) {
+    const times: number[] = [];
+    const prefills: number[] = [];
+    const stepTimes: number[] = [];
+    for (let i = 0; i < FRAMES + WARMUP; i++) {
+      const rows = inputsOf();
+      const t = performance.now();
+      await frame(session, store, rows, capture, readback);
+      if (i >= WARMUP) {
+        times.push(performance.now() - t);
+        prefills.push(split.prefill);
+        stepTimes.push(split.steps);
+      }
+    }
+    summary[name] = +median(times).toFixed(1);
+    log(`${name}: frame (prefill + 14 steps) median ${summary[name]} ms, best ${Math.min(...times).toFixed(1)} ms; prefill ${median(prefills).toFixed(1)} ms, 14 steps ${median(stepTimes).toFixed(1)} ms (${(median(stepTimes) / 14).toFixed(2)} per step)`);
+  }
+  state.results = { captureCreated: true, maxDiff, frameMedianMs: summary };
 }
 
-run().catch((err: unknown) => {
-  state.error = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
-  log(`error: ${state.error}`);
-  state.done = true;
-});
+run()
+  .catch((err: unknown) => {
+    state.error = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
+    log(`error: ${state.error}`);
+  })
+  .finally(() => {
+    state.done = true;
+  });
