@@ -17,6 +17,7 @@ const repo = params.get('model') ?? 'Qwen__Qwen3-TTS-12Hz-0.6B-Base';
 const dir = params.get('dir') ?? 'code_predictor_i8';
 const FRAMES = Number(params.get('frames') ?? 30);
 const WARMUP = 6;
+const BATCH = Number(params.get('batch') ?? 1);
 const LAYERS = 5;
 const KV_HEADS = 8;
 const HEAD_DIM = 128;
@@ -109,21 +110,21 @@ async function run(): Promise<void> {
   };
   const makeStore = (): Store => {
     const names = Array.from({ length: LAYERS }, (_, i) => [`${i}.key`, `${i}.value`]).flat();
-    const mask = buffer('int64', [1, MAX_LENGTH]);
-    device.queue.writeBuffer(mask.gpuBuffer as GPUBuffer, 0, new BigInt64Array(MAX_LENGTH).fill(1n));
+    const mask = buffer('int64', [BATCH, MAX_LENGTH]);
+    device.queue.writeBuffer(mask.gpuBuffer as GPUBuffer, 0, new BigInt64Array(BATCH * MAX_LENGTH).fill(1n));
     return {
-      kv: names.map(() => buffer('float32', [1, KV_HEADS, MAX_LENGTH, HEAD_DIM])),
+      kv: names.map(() => buffer('float32', [BATCH, KV_HEADS, MAX_LENGTH, HEAD_DIM])),
       kvNames: names.map((n) => `past_key_values.${n}`),
       presentNames: names.map((n) => `present.${n}`),
       mask,
-      seqlens: buffer('int32', [1]),
+      seqlens: buffer('int32', [BATCH]),
       total: buffer('int32', []),
-      embeds: buffer('float32', [1, 1, WIDTH]),
-      logits: buffer('float32', [1, 1, LOGITS]),
+      embeds: buffer('float32', [BATCH, 1, WIDTH]),
+      logits: buffer('float32', [BATCH, 1, LOGITS]),
     };
   };
   const writeLengths = (s: Store, total: number) => {
-    device.queue.writeBuffer(s.seqlens.gpuBuffer as GPUBuffer, 0, Int32Array.of(total - 1));
+    device.queue.writeBuffer(s.seqlens.gpuBuffer as GPUBuffer, 0, new Int32Array(BATCH).fill(total - 1));
     device.queue.writeBuffer(s.total.gpuBuffer as GPUBuffer, 0, Int32Array.of(total));
   };
   const kvFeeds = (s: Store) => {
@@ -141,11 +142,13 @@ async function run(): Promise<void> {
     const frameStart = performance.now();
     const { feeds, fetches } = kvFeeds(s);
     writeLengths(s, 2);
-    const pre = new Float32Array(2 * WIDTH);
-    pre.set(rows[0]!, 0);
-    pre.set(rows[1]!, WIDTH);
+    const pre = new Float32Array(BATCH * 2 * WIDTH);
+    for (let b = 0; b < BATCH; b++) {
+      pre.set(rows[0]!, b * 2 * WIDTH);
+      pre.set(rows[1]!, b * 2 * WIDTH + WIDTH);
+    }
     const prefill = await session.run(
-      { attention_mask: s.mask, inputs_embeds: new ort.Tensor('float32', pre, [1, 2, WIDTH]), [SEQLENS_INPUT]: s.seqlens, [TOTAL_LENGTH_INPUT]: s.total, ...feeds },
+      { attention_mask: s.mask, inputs_embeds: new ort.Tensor('float32', pre, [BATCH, 2, WIDTH]), [SEQLENS_INPUT]: s.seqlens, [TOTAL_LENGTH_INPUT]: s.total, ...feeds },
       { ...fetches, logits: null },
       capture ? { extra: { gpu_graph_id: '-1' } } : undefined,
     );
@@ -156,7 +159,7 @@ async function run(): Promise<void> {
     if (prefill.logits!.location === 'gpu-buffer') prefill.logits!.dispose();
     for (let j = 0; j < STEPS - 1; j++) {
       writeLengths(s, 3 + j);
-      device.queue.writeBuffer(s.embeds.gpuBuffer as GPUBuffer, 0, rows[2 + j]!);
+      for (let b = 0; b < BATCH; b++) device.queue.writeBuffer(s.embeds.gpuBuffer as GPUBuffer, b * WIDTH * 4, rows[2 + j]!);
       await session.run(
         { attention_mask: s.mask, inputs_embeds: s.embeds, [SEQLENS_INPUT]: s.seqlens, [TOTAL_LENGTH_INPUT]: s.total, ...feeds },
         { ...fetches, logits: s.logits },
