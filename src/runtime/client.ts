@@ -20,7 +20,7 @@ import { backgroundDownloadsSupported, backgroundRegistration, downloadInBackgro
 import { Breadcrumbs, interruptedDownload, killedForMemory, type Breadcrumb, type RiskyStep } from './breadcrumbs';
 import { RuntimeError, type GenerationRequest, type GenerationResult, type LoadResult } from './contract';
 import type { ImageGenerationProgress, ImageGenerationRequest, ImageGenerationResult } from './image/image-engine';
-import type { SpeechGenerationProgress, SpeechGenerationRequest, SpeechGenerationResult } from './speech/speech-engine';
+import type { BatchOutcome, SpeechGenerationProgress, SpeechGenerationRequest, SpeechGenerationResult } from './speech/speech-engine';
 import type { CheckResult, DebugFault, DebugScore, RuntimeStatus, StorageReport, WorkerEvent, WorkerRequest, WorkerResults } from './worker/protocol';
 
 type Pending = {
@@ -30,6 +30,7 @@ type Pending = {
   onProgress?: (step: DeviceTestStep, sofar: DeviceTestSoFar) => void;
   onImageProgress?: (progress: ImageGenerationProgress) => void;
   onSpeechProgress?: (progress: SpeechGenerationProgress) => void;
+  onSpeechBatchProgress?: (index: number, progress: SpeechGenerationProgress) => void;
   onMemoryStep?: (heldBytes: number, nextBytes: number) => void;
 };
 
@@ -233,17 +234,18 @@ export class RuntimeClient {
    * comparing and testing; such loads and their replies aren't recorded as
    * measurements.
    */
-  load(modelId: string, options: { artifact?: string } = {}): Promise<LoadResult> {
+  load(modelId: string, options: { artifact?: string; batch?: boolean } = {}): Promise<LoadResult> {
     const loaded = this.status.load;
     const streamExperts = this.streamingPlanner?.(modelId) ?? undefined;
     const alreadyLoaded =
       this.status.state === 'ready' &&
       loaded?.modelId === modelId &&
       (!options.artifact || loaded.artifactId === options.artifact) &&
-      !loaded.streamedExperts === !streamExperts;
+      !loaded.streamedExperts === !streamExperts &&
+      !loaded.batched === !options.batch;
     if (this.status.needsRestart || (this.ranModel && !alreadyLoaded && this.idle())) this.restart();
     this.requestPersistence();
-    const attempt = () => this.request<'load'>({ kind: 'load', modelId, artifact: options.artifact, streamExperts });
+    const attempt = () => this.request<'load'>({ kind: 'load', modelId, artifact: options.artifact, streamExperts, batch: options.batch });
     this.leftDuringLoad = typeof document !== 'undefined' && document.visibilityState === 'hidden' ? modelId : null;
     const run = async () => {
       if (!options.artifact && !alreadyLoaded) await this.downloadAheadInBackground(modelId);
@@ -467,6 +469,27 @@ export class RuntimeClient {
     return { result, cancel: () => this.post({ kind: 'cancel', targetRequestId: requestId }) };
   }
 
+  /**
+   * Several speech requests at once (a Qwen3-TTS model loaded with `load(id, { batch: true })`): `onProgress` gets each
+   * request's audio, in order, under its index in `requests`; the result has one outcome per request (its result, or the
+   * error that stopped only that one). Cancelling keeps the outcomes of requests that had finished.
+   */
+  generateSpeechBatch(
+    requests: SpeechGenerationRequest[],
+    onProgress: (index: number, progress: SpeechGenerationProgress) => void,
+  ): { result: Promise<BatchOutcome[]>; cancel: () => void } {
+    const requestId = this.nextId++;
+    const result = this.track(
+      'speech',
+      this.status.modelId ?? undefined,
+      new Promise<BatchOutcome[]>((resolve, reject) => {
+        this.pending.set(requestId, { resolve: resolve as (v: unknown) => void, reject, onSpeechBatchProgress: onProgress });
+        this.post({ kind: 'generate-speech-batch', requestId, requests });
+      }),
+    );
+    return { result, cancel: () => this.post({ kind: 'cancel', targetRequestId: requestId }) };
+  }
+
   /** Drops the cached state of the last reply, so the next request starts from scratch. */
   forgetLastReply(): void {
     this.post({ kind: 'reset' });
@@ -582,6 +605,9 @@ export class RuntimeClient {
         return;
       case 'speech-progress':
         this.pending.get(event.requestId)?.onSpeechProgress?.(event.progress);
+        return;
+      case 'speech-batch-progress':
+        this.pending.get(event.requestId)?.onSpeechBatchProgress?.(event.index, event.progress);
         return;
       case 'device-test-progress':
         this.pending.get(event.requestId)?.onProgress?.(event.step, event.sofar);

@@ -128,6 +128,8 @@ export interface LoadResult {
   timings: LoadTimings;
   /** A mixture of experts running from storage: its experts are read as needed, with this much GPU memory for them. */
   streamedExperts?: { cacheBytes: number };
+  /** A speech model loaded for batched generation (RuntimeClient.generateSpeechBatch): extra graphs and a second talker session. */
+  batched?: boolean;
 }
 
 export interface GenerationOptions {

@@ -1,5 +1,5 @@
 import type { ImageGenerationProgress, ImageGenerationRequest, ImageGenerationResult } from '../image/image-engine';
-import type { SpeechGenerationProgress, SpeechGenerationRequest, SpeechGenerationResult } from '../speech/speech-engine';
+import type { BatchOutcome, SpeechGenerationProgress, SpeechGenerationRequest, SpeechGenerationResult } from '../speech/speech-engine';
 // Messages between the main thread (RuntimeClient) and the inference worker.
 
 import type { DeviceTestResult, DeviceTestSoFar, DeviceTestStep, MemoryCheck } from '../../device/device-test';
@@ -71,12 +71,15 @@ export type WorkerRequest =
   | { kind: 'check'; requestId: number; modelId: string }
   /** `artifact`: development only, see RuntimeClient.load. */
   /** `streamExperts`: run a mixture-of-experts model with streamed experts and this much memory for them. */
-  | { kind: 'load'; requestId: number; modelId: string; artifact?: string; streamExperts?: { cacheBytes: number } }
+  /** `batch`: also prepare a speech model for generate-speech-batch. */
+  | { kind: 'load'; requestId: number; modelId: string; artifact?: string; streamExperts?: { cacheBytes: number }; batch?: boolean }
   | { kind: 'generate'; requestId: number; request: GenerationRequest }
   /** An image from the loaded image model (see src/runtime/image). */
   | { kind: 'generate-image'; requestId: number; request: ImageGenerationRequest }
   /** Speech from the loaded speech model (see src/runtime/speech); audio arrives as `speech-progress` events. */
   | { kind: 'generate-speech'; requestId: number; request: SpeechGenerationRequest }
+  /** Several speech requests at once (see SpeechEngine.generateBatch); each one's audio arrives as `speech-batch-progress` events. */
+  | { kind: 'generate-speech-batch'; requestId: number; requests: SpeechGenerationRequest[] }
   | { kind: 'cancel'; targetRequestId: number }
   | { kind: 'cancel-load' }
   | { kind: 'reset' }
@@ -102,6 +105,7 @@ export interface WorkerResults {
   generate: GenerationResult;
   'generate-image': ImageGenerationResult;
   'generate-speech': SpeechGenerationResult;
+  'generate-speech-batch': BatchOutcome[];
   unload: null;
   storage: StorageReport;
   'download-plan': DownloadPlan;
@@ -126,6 +130,7 @@ export type WorkerEvent =
   | { kind: 'delta'; requestId: number; text: string }
   | { kind: 'image-progress'; requestId: number; progress: ImageGenerationProgress }
   | { kind: 'speech-progress'; requestId: number; progress: SpeechGenerationProgress }
+  | { kind: 'speech-batch-progress'; requestId: number; index: number; progress: SpeechGenerationProgress }
   | { kind: 'device-test-progress'; requestId: number; step: DeviceTestStep; sofar: DeviceTestSoFar }
   /** The memory check holds `heldBytes` and is about to hold `nextBytes`. */
   | { kind: 'memory-check-progress'; requestId: number; heldBytes: number; nextBytes: number }

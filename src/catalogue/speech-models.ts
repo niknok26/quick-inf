@@ -207,6 +207,12 @@ export type SpeechPipeline =
        * gumbel [15,1,2048]; out: codes [1,15] (float), embed_sum [1,1,H]. 0.6B only (no projection to the predictor's width).
        */
       cpFrame?: SpeechGraph;
+      /**
+       * The same frame graph for B streams at once (merge_qwen3_tts_cp.py --batch B): hidden [B,1,H], c0 [B,1] int64,
+       * gumbel [B,15,2048]; codes [B,15], embed_sum [B,1,H]. Batched generation (SpeechEngine.generateBatch) picks the
+       * smallest size that holds its streams. Dev: the engine loads these only when asked to batch.
+       */
+      cpFrameBatches?: { size: number; graph: SpeechGraph }[];
       textEmbed: SpeechGraph;
       /** Codec embeddings: `embeds` for the talker, and (1.7B) `cp_embeds`, the same rows projected for the code predictor. */
       codecEmbed: SpeechGraph;
@@ -350,6 +356,8 @@ const OPENRAIL: ModelLicense = {
 };
 
 const file = (path: string, sizeBytes: number, sha256: string): ArtifactFile => ({ path, sizeBytes, sha256 });
+/** One file object for the 0.6B Base's code-predictor graphs to share (the loader finds a file by identity). */
+const QWEN_06B_CP_DATA = file('code_predictor/model.onnx.data', 157467648, '78b51949a5ef42945423e326725e1deaafd023a85f07cfb9e62eee4cae60ef62');
 
 /**
  * Our English pronunciation dictionary (Misaki's lexicons, compacted by tools/export/build_g2p_lexicon.py), shared
@@ -1103,8 +1111,12 @@ const ALL_SPEECH_MODELS: readonly SpeechModelSpec[] = [
       },
       cpFrame: {
         graph: file('code_predictor/frame.onnx', 22003883, '6bc6298595dd15195a7eb83e0eec8b1b0f62c627eb5b453fa40bcfcdfab771c9'),
-        data: [file('code_predictor/model.onnx.data', 157467648, '78b51949a5ef42945423e326725e1deaafd023a85f07cfb9e62eee4cae60ef62')],
+        data: [QWEN_06B_CP_DATA],
       },
+      cpFrameBatches: [
+        { size: 4, graph: { graph: file('code_predictor/frame_b4.onnx', 22007144, '3ede614356b32e7e8985a427f624159e58907a8492c032024b65f8b7b36c288f'), data: [QWEN_06B_CP_DATA] } },
+        { size: 8, graph: { graph: file('code_predictor/frame_b8.onnx', 22011468, '814ff5ebe775662c1cc7b2232868db517e8d580eec802238afd543d6251b1133'), data: [QWEN_06B_CP_DATA] } },
+      ],
       textEmbed: { graph: file('text_embed_latin_q4.onnx', 64341976, '7cd45f953f00bbed65667f7f16bb15267cdb91bd33c811ef42200ca9b76e65b6') },
       codecEmbed: { graph: file('codec_embed_q4.onnx', 21627240, 'e837468ed5aadc73e5ec0f7a3437f15fe137aac70ecc3a5c265300e93856e4b4') },
       decoder: { graph: file('tok_decoder_q4c8.onnx', 129800340, '1100c403c758e52992fe922f13fae1763a3ef2860d598e0072a5d5590504b4c2') },

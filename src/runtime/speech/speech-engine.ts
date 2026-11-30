@@ -31,6 +31,7 @@ import { fromHalf, gaussian, toHalf } from '../image/schedulers';
 import { BpeTokenizer } from '../../tokenizer/bpe-tokenizer';
 import { UnigramTokenizer } from '../../tokenizer/unigram-tokenizer';
 import { CharBpeTokenizer } from './char-bpe';
+import { StaticTalker } from './qwen-static-talker';
 import { encodeWithTags, prepareLanguage, puncNorm } from './chatterbox-text';
 import { normalizeEnglish as normalizeCosyEnglish, splitParagraph } from './cosyvoice-text';
 import { chunkPause, normalizeTtsText, sentencePieceText, splitText } from './moss-text';
@@ -82,6 +83,15 @@ interface Loaded {
   json: Map<string, unknown>;
   /** Things built once per load (tokenizers). */
   cache: Map<string, unknown>;
+  /** Qwen3-TTS loaded for batched generation (generateBatch): the static talker and the batched code predictors by size. */
+  batch?: { talker: StaticTalker; cp: Map<number, InferenceSession> };
+}
+
+/** One request's outcome in a batch: its result, or the error that stopped just that stream. */
+export interface BatchOutcome {
+  index: number;
+  result?: SpeechGenerationResult;
+  error?: { code: string; message: string; retryable?: boolean };
 }
 
 /** Silence between chunks, as Supertonic's own pipeline leaves (seconds). */
@@ -96,7 +106,13 @@ export class SpeechEngine {
     return this.loaded?.model.id ?? null;
   }
 
-  async load(model: SpeechModelSpec, files: SpeechFileSource, processor: 'gpu' | 'cpu' = 'gpu'): Promise<{ sessionMs: number }> {
+  /** Loaded with `batch` (see generateBatch). */
+  get batched(): boolean {
+    return !!this.loaded?.batch;
+  }
+
+  /** `options.batch`: also build what generateBatch needs (Qwen3-TTS on the GPU): a second, static talker session and the batched code predictors. */
+  async load(model: SpeechModelSpec, files: SpeechFileSource, processor: 'gpu' | 'cpu' = 'gpu', options: { batch?: boolean } = {}): Promise<{ sessionMs: number }> {
     await this.unload();
     const start = performance.now();
     const loaded: Loaded = { model, pipeline: model.pipeline, sessions: new Map(), files, json: new Map(), cache: new Map() };
@@ -160,6 +176,21 @@ export class SpeechEngine {
         const onCpu = pipeline.kind === 'moss' && (role === 'sampleFrame' || role === 'codec');
         if (onCpu) gpuOutputs = [];
         loaded.sessions.set(role, await createGraphSession(files.source(g.graph), onCpu ? null : device, data, gpuOutputs, { freeDimensions }));
+      }
+      if (options.batch && device && model.pipeline.kind === 'qwen3-tts' && model.pipeline.cpFrameBatches?.length) {
+        const pipeline = model.pipeline;
+        const dataOf = (g: { data?: ArtifactFile[] }) => Object.fromEntries((g.data ?? []).map((f) => [f.path.slice(f.path.lastIndexOf('/') + 1), files.source(f)]));
+        const cfg = JSON.parse(new TextDecoder().decode(files.bytes(pipeline.config))) as QwenConfig;
+        const talker = await StaticTalker.create(device, files.source(pipeline.talker.graph), dataOf(pipeline.talker), {
+          layers: QWEN_TALKER_LAYERS,
+          kvHeads: QWEN_KV_HEADS,
+          headDim: QWEN_HEAD_DIM,
+          width: cfg.talker_config.hidden_size,
+          vocab: cfg.talker_config.vocab_size,
+        });
+        const cp = new Map<number, InferenceSession>();
+        for (const b of pipeline.cpFrameBatches ?? []) cp.set(b.size, await createGraphSession(files.source(b.graph.graph), device, dataOf(b.graph), []));
+        loaded.batch = { talker, cp };
       }
       // Binary data files (voices, embeddings) are read now: the files are only open while the model loads.
       for (const file of speechModelFiles(model).filter((f) => f.path.endsWith('.bin'))) {
@@ -1467,6 +1498,278 @@ export class SpeechEngine {
   }
 
   /**
+   * Several requests at once (Qwen3-TTS clone voices; the engine must have been loaded with `batch`): their prompts are
+   * prefilled one by one into the slots of a static talker, then all streams decode together, a batched code predictor
+   * making each frame's other 15 codes. Audio is handed out per stream, in order, as `QWEN_PARTIAL_FRAMES` of frames are
+   * ready and at the end; a stream that finishes early frees nothing but is not waited for. Every request gets an outcome:
+   * a result, or the error that stopped just that stream (cancel keeps the streams already finished).
+   */
+  async generateBatch(
+    requests: SpeechGenerationRequest[],
+    onProgress: (index: number, progress: SpeechGenerationProgress) => void,
+  ): Promise<BatchOutcome[]> {
+    const loaded = this.loaded;
+    if (!loaded) throw new RuntimeError('not-loaded', 'Load the model first.');
+    const batch = loaded.batch;
+    if (loaded.pipeline.kind !== 'qwen3-tts' || !batch) throw new RuntimeError('generation-failed', 'This model was not loaded for batched generation.');
+    this.cancelRequested = false;
+    this.stages = {};
+    const outcomes: BatchOutcome[] = requests.map((_, index) => ({ index, error: { code: 'cancelled', message: 'Stopped.' } }));
+    const largest = Math.max(...batch.cp.keys());
+    for (let from = 0; from < requests.length && !this.cancelRequested; from += largest) {
+      await this.qwenBatchGroup(loaded, loaded.pipeline, requests.slice(from, from + largest), from, onProgress, outcomes);
+    }
+    return outcomes;
+  }
+
+  private async qwenBatchGroup(
+    loaded: Loaded,
+    pipeline: Extract<SpeechPipeline, { kind: 'qwen3-tts' }>,
+    requests: SpeechGenerationRequest[],
+    offset: number,
+    onProgress: (index: number, progress: SpeechGenerationProgress) => void,
+    outcomes: BatchOutcome[],
+  ): Promise<void> {
+    const ort = getOrt();
+    const batch = loaded.batch!;
+    const started = performance.now();
+    const cfg = json(loaded, pipeline.config) as QwenConfig;
+    const tc = cfg.talker_config;
+    const [cpVocab, groups, eos] = [tc.code_predictor_config.vocab_size, tc.num_code_groups, tc.codec_eos_token_id];
+    const width = tc.hidden_size;
+    const [textEmbed, codecEmbed, decoder] = [loaded.sessions.get('textEmbed')!, loaded.sessions.get('codecEmbed')!, loaded.sessions.get('decoder')!];
+    let tokenizer = loaded.cache.get('tokenizer') as BpeTokenizer | undefined;
+    if (!tokenizer) {
+      tokenizer = BpeTokenizer.fromJSON(json(loaded, pipeline.tokenizer));
+      loaded.cache.set('tokenizer', tokenizer);
+    }
+    const named = async <T>(graph: string, run: () => Promise<T>): Promise<T> => {
+      const began = performance.now();
+      try {
+        return await run();
+      } finally {
+        this.stages[graph] = (this.stages[graph] ?? 0) + performance.now() - began;
+      }
+    };
+    const lookup = async (graph: InferenceSession, ids: number[]) => {
+      const out = await graph.run({ ids: new ort.Tensor('int64', BigInt64Array.from(ids, BigInt), [1, ids.length]) });
+      const t = out.embeds!;
+      const n = t.size / ids.length;
+      const rows = Array.from({ length: ids.length }, (_, i) => (t.data as Float32Array).slice(i * n, (i + 1) * n));
+      t.dispose();
+      return rows;
+    };
+
+    // The streams: each request's prompt (clone voices only) and its state.
+    interface Stream {
+      index: number;
+      request: SpeechGenerationRequest;
+      slot: number;
+      rows: Float32Array[];
+      trailing: Float32Array[];
+      padE: Float32Array;
+      maxFrames: number;
+      capacity: number;
+      frames: number[][];
+      emitted: number;
+      samples: number;
+      firstAudioMs: number;
+      logits: Float32Array;
+      hidden: Float32Array;
+      active: boolean;
+    }
+    const fail = (index: number, err: unknown) => {
+      outcomes[offset + index] = { index: offset + index, error: err instanceof RuntimeError ? err.toInfo() : { code: 'generation-failed', message: message(err), retryable: false } };
+    };
+    const references = new Map<SpeechGenerationRequest['reference'], { xvec: Float32Array; refCodes: number[][] }>();
+    const streams: Stream[] = [];
+    const [bosE, eosE, padE] = await lookup(textEmbed, [cfg.tts_bos_token_id, cfg.tts_eos_token_id, cfg.tts_pad_token_id]);
+    for (const [index, request] of requests.entries()) {
+      try {
+        this.throwIfCancelled();
+        const ref = request.reference;
+        const text = request.text.trim();
+        if (!text) throw new RuntimeError('generation-failed', 'There is no text to speak.');
+        if (!ref?.audio.length || !pipeline.encoder || !pipeline.speaker) throw new RuntimeError('generation-failed', 'Batched generation needs a cloned voice (a reference clip with its text).');
+        const refText = ref.text.trim();
+        if (!refText) throw new RuntimeError('generation-failed', 'Voice cloning needs the reference clip\u2019s text.');
+        let prepared = references.get(ref);
+        if (!prepared) {
+          prepared = await this.qwenReference(loaded, pipeline, ref.audio, groups, named);
+          references.set(ref, prepared);
+        }
+        const language = request.settings.language ?? loaded.model.defaults.language ?? 'english';
+        const langId = language === 'chinese' ? tc.codec_language_id.english! : tc.codec_language_id[language] ?? tc.codec_language_id.english!;
+        const { role, body } = qwenPrompt(tokenizer, text);
+        const rows: Float32Array[] = [];
+        rows.push(...(await lookup(textEmbed, role)));
+        const prefix = await lookup(codecEmbed, [tc.codec_think_id, tc.codec_think_bos_id, langId, tc.codec_think_eos_id, tc.codec_pad_id]);
+        prefix.slice(0, -1).forEach((c) => rows.push(add(padE!, c)));
+        rows.push(add(padE!, prepared.xvec), add(bosE!, prefix[prefix.length - 1]!));
+        const icl = await named('icl prompt', () => this.qwenIcl(loaded, pipeline, qwenPrompt(tokenizer!, refText).body.concat(body), prepared!.refCodes, eosE!));
+        rows.push(...icl.rows);
+        const maxFrames = Math.min(QWEN_MAX_FRAMES, 25 + 9 * (refText.length + body.length));
+        const capacity = Math.min(rows.length + maxFrames, QWEN_BATCH_POSITIONS);
+        if (rows.length >= QWEN_BATCH_POSITIONS - 40) throw new RuntimeError('generation-failed', 'This slide\u2019s prompt is too long for a batch; generate it on its own.');
+        streams.push({ index: offset + index, request, slot: streams.length, rows, trailing: icl.trailing, padE: padE!, maxFrames, capacity, frames: [], emitted: 0, samples: 0, firstAudioMs: 0, logits: new Float32Array(0), hidden: new Float32Array(0), active: true });
+      } catch (err) {
+        fail(index, err);
+        if (err instanceof RuntimeError && err.code === 'cancelled') return;
+      }
+    }
+    if (streams.length === 0) return;
+    const size = [...batch.cp.keys()].sort((a, b) => a - b).find((s) => s >= streams.length)!;
+    const cpFrame = batch.cp.get(size)!;
+    const capacity = Math.max(...streams.map((s) => s.capacity));
+    batch.talker.start(size, capacity);
+    const finish = async (s: Stream, error?: unknown) => {
+      s.active = false;
+      if (error) {
+        fail(s.index - offset, error);
+        return;
+      }
+      if (s.frames.length > s.emitted) await emitRange(s, s.frames.length);
+      outcomes[s.index] = { index: s.index, result: { sampleRate: loaded.model.sampleRate, samples: s.samples, timings: { firstAudioMs: s.firstAudioMs, totalMs: performance.now() - started, stages: { ...this.stages, frames: s.frames.length } } } };
+    };
+    const emitRange = async (s: Stream, end: number) => {
+      const audio = await named('codec decode', () => this.qwenDecodeRange(decoder, s.frames, s.emitted, end));
+      s.emitted = end;
+      s.samples += audio.length;
+      if (!s.firstAudioMs) s.firstAudioMs = performance.now() - started;
+      onProgress(s.index, { audio, chunk: s.emitted, chunks: s.emitted });
+    };
+    try {
+      for (const s of streams) {
+        this.throwIfCancelled();
+        try {
+          ({ logits: s.logits, hidden: s.hidden } = await named('talker prefill', () => batch.talker.prefill(s.slot, s.rows)));
+        } catch (err) {
+          await finish(s, err);
+        }
+      }
+      for (let step = 0; ; step++) {
+        this.throwIfCancelled();
+        // Each active stream's first code (the talker's logits, with the repetition penalty and the stop code's rules).
+        const chosen: Stream[] = [];
+        for (const s of streams) {
+          if (!s.active) continue;
+          if (step >= s.maxFrames) {
+            await finish(s);
+            continue;
+          }
+          const logits = s.logits;
+          for (const t of new Set(s.frames.map((f) => f[0]!))) logits[t] = logits[t]! < 0 ? logits[t]! * 1.05 : logits[t]! / 1.05;
+          for (let t = tc.vocab_size - 1024; t < tc.vocab_size; t++) if (t !== eos) logits[t] = -Infinity;
+          if (s.frames.length < 2) logits[eos] = -Infinity;
+          const c0 = sampleTopK(logits, s.request.settings.temperature ?? 0.9, s.request.settings.topK ?? 50);
+          if (c0 === eos) {
+            await finish(s);
+            continue;
+          }
+          s.frames.push([c0]);
+          chosen.push(s);
+        }
+        if (chosen.length === 0) break;
+        // One run of the batched code predictor for all of them (the others' rows are zeros).
+        const hidden = new Float32Array(size * width);
+        const c0 = new BigInt64Array(size);
+        for (const s of chosen) {
+          hidden.set(s.hidden, s.slot * width);
+          c0[s.slot] = BigInt(s.frames[s.frames.length - 1]![0]!);
+        }
+        const out = await named('code predictor', () =>
+          cpFrame.run({
+            hidden: new ort.Tensor('float32', hidden, [size, 1, width]),
+            c0: new ort.Tensor('int64', c0, [size, 1]),
+            gumbel: new ort.Tensor('float32', gumbelNoise(size * (groups - 1) * cpVocab, 0.9), [size, groups - 1, cpVocab]),
+          }),
+        );
+        const codes = out.codes!.data as Float32Array;
+        const sums = (out.embed_sum!.data as Float32Array).slice();
+        out.codes!.dispose();
+        out.embed_sum!.dispose();
+        const inputs: (Float32Array | null)[] = Array<Float32Array | null>(size).fill(null);
+        for (const s of chosen) {
+          const frame = s.frames[s.frames.length - 1]!;
+          for (let g = 0; g < groups - 1; g++) frame.push(Math.round(codes[s.slot * (groups - 1) + g]!));
+          const textRow = s.trailing[s.frames.length] ?? s.padE;
+          inputs[s.slot] = add(sums.slice(s.slot * width, (s.slot + 1) * width), textRow);
+        }
+        const next = await named('talker step', () => batch.talker.step(inputs));
+        for (const s of chosen) {
+          s.logits = next.logits.slice(s.slot * tc.vocab_size, (s.slot + 1) * tc.vocab_size);
+          s.hidden = next.hidden.slice(s.slot * width, (s.slot + 1) * width);
+          if (batch.talker.length(s.slot) + 1 >= s.capacity) {
+            await finish(s, new RuntimeError('generation-failed', `This slide is longer than a batch slot (${s.capacity} positions); generate it on its own.`));
+            continue;
+          }
+          if (s.frames.length - s.emitted >= QWEN_PARTIAL_FRAMES) await emitRange(s, s.emitted + QWEN_PARTIAL_FRAMES);
+        }
+      }
+    } catch (err) {
+      // Cancelled or broken: streams that finished keep their outcomes; the rest get the error.
+      for (const s of streams) if (s.active) await finish(s, err).catch(() => {});
+      if (!(err instanceof RuntimeError && err.code === 'cancelled')) throw err;
+    } finally {
+      batch.talker.release();
+    }
+  }
+
+  /** A reference clip's x-vector and codes (shared by the requests of a batch that use the same clip). */
+  private async qwenReference(
+    loaded: Loaded,
+    pipeline: Extract<SpeechPipeline, { kind: 'qwen3-tts' }>,
+    clip: Float32Array,
+    groups: number,
+    named: <T>(graph: string, run: () => Promise<T>) => Promise<T>,
+  ): Promise<{ xvec: Float32Array; refCodes: number[][] }> {
+    const ort = getOrt();
+    const inputRate = (role: string) => {
+      const meta = loaded.sessions.get(role)!.inputMetadata.find((m) => m.name === 'audio');
+      const dims = meta && 'shape' in meta ? meta.shape : undefined;
+      const n = dims && typeof dims[1] === 'number' ? dims[1] : 0;
+      return n >= 8000 && n <= 96000 ? n : 24000;
+    };
+    const [encoderRate, speakerRate] = [pipeline.encoder ? inputRate('encoder') : 24000, pipeline.speaker ? inputRate('speaker') : 24000];
+    const resample = (audio: Float32Array, from: number, to: number) => {
+      if (from === to) return audio;
+      const out = new Float32Array(Math.round((audio.length * to) / from));
+      out.forEach((_, i) => {
+        const at = (i * from) / to;
+        const lo = Math.floor(at);
+        out[i] = audio[lo]! + (audio[Math.min(lo + 1, audio.length - 1)]! - audio[lo]!) * (at - lo);
+      });
+      return out;
+    };
+    const spkLen = Math.round((clip.length * speakerRate) / 24000);
+    const spkOut = await named('speaker', () => loaded.sessions.get('speaker')!.run({ audio: new ort.Tensor('float32', resample(clip, 24000, speakerRate), [1, spkLen]) }));
+    const xvec = (((spkOut.xvector ?? Object.values(spkOut)[0]!) as Tensor).data as Float32Array).slice();
+    for (const v of Object.values(spkOut)) v.dispose();
+    const refFrames = Math.ceil((clip.length * encoderRate) / 24000 / QWEN_FRAME_SAMPLES);
+    const padded = new Float32Array(refFrames * QWEN_FRAME_SAMPLES);
+    padded.set(resample(clip, 24000, encoderRate));
+    const encOut = await named('encoder', () => loaded.sessions.get('encoder')!.run({ audio: new ort.Tensor('float32', padded, [1, padded.length]) }));
+    const codesT = (encOut.codes ?? Object.values(encOut)[0]!) as Tensor;
+    const raw = Array.from(codesT.data as BigInt64Array, Number);
+    codesT.dispose();
+    return { xvec, refCodes: Array.from({ length: groups }, (_, g) => raw.slice(g * refFrames, (g + 1) * refFrames)) };
+  }
+
+  /** The audio of frames [start, end) (at most one decoder chunk), decoded with the frames before as left context. */
+  private async qwenDecodeRange(decoder: InferenceSession, frames: number[][], start: number, end: number): Promise<Float32Array> {
+    const ort = getOrt();
+    this.throwIfCancelled();
+    const from = Math.max(0, start - QWEN_DECODE_CONTEXT);
+    const chunk = frames.slice(from, end);
+    const codes = new BigInt64Array(16 * chunk.length);
+    chunk.forEach((f, t) => f.forEach((c, g) => (codes[g * chunk.length + t] = BigInt(c))));
+    const audio = (await decoder.run({ codes: new ort.Tensor('int64', codes, [1, 16, chunk.length]) })).audio!;
+    const out = (audio.data as Float32Array).slice((start - from) * QWEN_FRAME_SAMPLES);
+    audio.dispose();
+    return out;
+  }
+
+  /**
    * VibeVoice Realtime, as its streaming generate runs it (the repository's README): the voice's prompt caches for
    * the text LM and the positive and negative TTS LM; then, while text is left, its next 5 tokens through the text LM
    * and the TTS LM, followed by 6 latents, each from the diffusion head (guidance 1.5 against the negative cache),
@@ -2153,6 +2456,9 @@ const QWEN_MAX_FRAMES = 8192;
 const QWEN_FRAME_SAMPLES = 1920;
 const QWEN_DECODE_CHUNK = 300;
 const QWEN_DECODE_CONTEXT = 25;
+/** Batched generation: positions per stream slot (the talker's cache is float32: ~229 KB per position per stream), and frames per partial audio hand-out. */
+const QWEN_BATCH_POSITIONS = 640;
+const QWEN_PARTIAL_FRAMES = 75;
 
 export interface QwenConfig {
   tts_bos_token_id: number;
@@ -2380,6 +2686,8 @@ function json(loaded: Loaded, file: ArtifactFile): unknown {
 }
 
 async function release(loaded: Loaded): Promise<void> {
+  await loaded.batch?.talker.dispose().catch(() => {});
+  loaded.batch = undefined;
   await Promise.all([...loaded.sessions.values()].map((s) => s.release().catch(() => {})));
   loaded.sessions.clear();
 }

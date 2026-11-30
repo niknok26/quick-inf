@@ -108,7 +108,7 @@ void (async () => {
   await root.removeEntry('tvmjs-opfs-store', { recursive: true }).catch(() => {});
 })();
 let status: RuntimeStatus = { state: 'idle', modelId: null };
-let loading: { modelId: string; artifactId?: string; streamed: boolean; promise: Promise<LoadResult>; abort: AbortController } | null = null;
+let loading: { modelId: string; artifactId?: string; streamed: boolean; batch: boolean; promise: Promise<LoadResult>; abort: AbortController } | null = null;
 let activeGeneration: number | null = null;
 let lastProgressAt = 0;
 
@@ -248,22 +248,25 @@ async function downloadPlan(modelId: string): Promise<DownloadPlan> {
 
 /** The streaming plan of the load in progress (one load runs at a time), from the page's memory limit. */
 let streamRequest: { cacheBytes: number } | undefined;
+/** Whether the load in progress should prepare a speech model for batched generation. */
+let batchRequest = false;
 
-async function load(modelId: string, artifactId?: string, streamExperts?: { cacheBytes: number }): Promise<LoadResult> {
+async function load(modelId: string, artifactId?: string, streamExperts?: { cacheBytes: number }, batch = false): Promise<LoadResult> {
   if (status.needsRestart && status.error) {
     throw new RuntimeError(status.error.code, status.error.message, status.error.retryable);
   }
   // The same build, run the same way (streamed experts or not).
-  const same = (r: LoadResult) => (!artifactId || r.artifactId === artifactId) && !r.streamedExperts === !streamExperts;
+  const same = (r: LoadResult) => (!artifactId || r.artifactId === artifactId) && !r.streamedExperts === !streamExperts && !r.batched === !batch;
   if (status.state === 'ready' && status.modelId === modelId && status.load && same(status.load)) return status.load;
-  if (loading?.modelId === modelId && loading.artifactId === artifactId && loading.streamed === !!streamExperts) return loading.promise;
+  if (loading?.modelId === modelId && loading.artifactId === artifactId && loading.streamed === !!streamExperts && loading.batch === batch) return loading.promise;
   if (activeGeneration !== null) throw new RuntimeError('busy', 'Stop the current response before loading a model.');
   if (loading) await cancelLoad();
 
   const abort = new AbortController();
   streamRequest = streamExperts;
+  batchRequest = batch;
   const promise = doLoad(modelId, abort.signal, artifactId);
-  loading = { modelId, artifactId, streamed: !!streamExperts, promise, abort };
+  loading = { modelId, artifactId, streamed: !!streamExperts, batch, promise, abort };
   try {
     return await promise;
   } finally {
@@ -489,7 +492,7 @@ async function loadSpeech(model: SpeechModelSpec, signal: AbortSignal): Promise<
   throwIfCancelled(signal);
   if (!compatibility.compatible) throw incompatible(compatibility);
   const { obtained, sessionMs } = await loadFiles(model, speechModelFiles(model), signal, (files) =>
-    speechEngine.load(model, files, compatibility.processor ?? 'gpu'),
+    speechEngine.load(model, files, compatibility.processor ?? 'gpu', { batch: batchRequest }),
   );
   if (signal.aborted) {
     await speechEngine.unload();
@@ -503,6 +506,7 @@ async function loadSpeech(model: SpeechModelSpec, signal: AbortSignal): Promise<
     precision: model.precision,
     downloadedBytes: obtained.downloadedBytes,
     timings: { ...obtained.timings, sessionMs, validateMs: 0 },
+    ...(speechEngine.batched && { batched: true }),
   };
 }
 
@@ -756,6 +760,27 @@ async function generateSpeech(requestId: number, msg: Extract<WorkerRequest, { k
   }
 }
 
+async function generateSpeechBatch(requestId: number, msg: Extract<WorkerRequest, { kind: 'generate-speech-batch' }>) {
+  if (status.state !== 'ready' || !status.load || speechEngine.modelId !== status.modelId) {
+    throw new RuntimeError('not-loaded', 'Load the model first.');
+  }
+  if (!status.load.batched) throw new RuntimeError('not-loaded', 'Load the model for batched generation first.');
+  if (activeGeneration !== null) throw new RuntimeError('busy', 'Speech is already being generated.');
+  const ready = status;
+  activeGeneration = requestId;
+  setStatus({ ...ready, state: 'generating' });
+  try {
+    return await speechEngine.generateBatch(msg.requests, (index, progress) => {
+      const event: WorkerEvent = { kind: 'speech-batch-progress', requestId, index, progress };
+      self.postMessage(event, { transfer: [progress.audio.buffer] });
+    });
+  } finally {
+    activeGeneration = null;
+    const state = currentStatus().state;
+    if (state === 'generating' || state === 'stopping') setStatus({ ...ready, state: 'ready' });
+  }
+}
+
 async function handle(msg: WorkerRequest): Promise<void> {
   switch (msg.kind) {
     case 'check':
@@ -763,7 +788,7 @@ async function handle(msg: WorkerRequest): Promise<void> {
     case 'load':
       return respond(
         msg.requestId,
-        () => load(msg.modelId, import.meta.env.DEV ? msg.artifact : undefined, msg.streamExperts),
+        () => load(msg.modelId, import.meta.env.DEV ? msg.artifact : undefined, msg.streamExperts, msg.batch),
         'load-failed',
       );
     case 'generate':
@@ -772,6 +797,8 @@ async function handle(msg: WorkerRequest): Promise<void> {
       return respond(msg.requestId, () => generateImage(msg.requestId, msg));
     case 'generate-speech':
       return respond(msg.requestId, () => generateSpeech(msg.requestId, msg));
+    case 'generate-speech-batch':
+      return respond(msg.requestId, () => generateSpeechBatch(msg.requestId, msg));
     case 'cancel':
       if (activeGeneration === msg.targetRequestId && status.state === 'generating') {
         adapter.cancel();
