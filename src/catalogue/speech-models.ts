@@ -1095,7 +1095,7 @@ const ALL_SPEECH_MODELS: readonly SpeechModelSpec[] = [
     languages: QWEN_LANGUAGES,
     pipeline: {
       kind: 'qwen3-tts',
-      tokenizer: file('tokenizer_latin.json', 3128674, '8b276677d5b615f6904eab012812b07f8bbcfa5d36b9a489edba4fe5ff875ad4'),
+      tokenizer: file('tokenizer_latin.json', 3131146, '14da3dbee81d5bda0e371dfd8db99aca44ff9bf57268784a2cd20f4fb9703129'),
       config: file('config.json', 4494, '2e714c787c8edb98b05432685cddb634add2de4d4e645f653d68251ef72ba011'),
       talker: {
         graph: file('talker/model.onnx', 232783, 'd890b911ee748b371fab8aa04444e35cd37ad6e62374cfe67010020b55db3044'),
@@ -1105,7 +1105,7 @@ const ALL_SPEECH_MODELS: readonly SpeechModelSpec[] = [
         graph: file('code_predictor/frame.onnx', 22003883, '6bc6298595dd15195a7eb83e0eec8b1b0f62c627eb5b453fa40bcfcdfab771c9'),
         data: [file('code_predictor/model.onnx.data', 157467648, '78b51949a5ef42945423e326725e1deaafd023a85f07cfb9e62eee4cae60ef62')],
       },
-      textEmbed: { graph: file('text_embed_latin_q4.onnx', 64334936, 'ef14428dac601142f4ac4e448f8d37acddb0db774eb928a8aee69c7395ffc156') },
+      textEmbed: { graph: file('text_embed_latin_q4.onnx', 64341976, '7cd45f953f00bbed65667f7f16bb15267cdb91bd33c811ef42200ca9b76e65b6') },
       codecEmbed: { graph: file('codec_embed_q4.onnx', 21627240, 'e837468ed5aadc73e5ec0f7a3437f15fe137aac70ecc3a5c265300e93856e4b4') },
       decoder: { graph: file('tok_decoder_q4c8.onnx', 129800340, '1100c403c758e52992fe922f13fae1763a3ef2860d598e0072a5d5590504b4c2') },
       encoder: { graph: file('tok_encoder_q4.onnx', 95037548, '31f42c9acaf25552718be611d402092944c80b527bc972593b3231cec9829af0') },
