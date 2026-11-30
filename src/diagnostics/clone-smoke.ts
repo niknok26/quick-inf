@@ -57,21 +57,24 @@ async function run(): Promise<void> {
   const loadStart = performance.now();
   const loaded = await client.load(MODEL_ID);
   log(`loaded on the ${loaded.processor} in ${Math.round(performance.now() - loadStart)} ms`);
-  const pieces: Float32Array[] = [];
-  const handle = client.generateSpeech(
-    { text, settings: {
-        voice: 'clone',
-        language: params.get('lang') ?? 'english',
-        ...(params.has('temp') && { temperature: Number(params.get('temp')) }),
-        ...(params.has('topk') && { topK: Number(params.get('topk')) }),
-      }, reference },
-    (p) => pieces.push(p.audio),
-  );
-  const r = await handle.result;
-  const seconds = r.samples / r.sampleRate;
-  log(`${seconds.toFixed(2)} s of audio in ${Math.round(r.timings.totalMs)} ms (rtf ${(r.timings.totalMs / 1000 / seconds).toFixed(2)})`);
-  log(`stages (ms): ${JSON.stringify(Object.fromEntries(Object.entries(r.timings.stages ?? {}).map(([k, v]) => [k, Math.round(v)])))}`);
-  state.results.clip = { text, refName, audioS: +seconds.toFixed(2), totalMs: Math.round(r.timings.totalMs), wav: await base64(encodeWav(pieces, r.sampleRate)) };
+  // ?repeat=N: the same request N times in this load (the codes route's reference decode is cached after the first).
+  for (let run = 1; run <= Number(params.get('repeat') ?? 1); run++) {
+    const pieces: Float32Array[] = [];
+    const handle = client.generateSpeech(
+      { text, settings: {
+          voice: 'clone',
+          language: params.get('lang') ?? 'english',
+          ...(params.has('temp') && { temperature: Number(params.get('temp')) }),
+          ...(params.has('topk') && { topK: Number(params.get('topk')) }),
+        }, reference },
+      (p) => pieces.push(p.audio),
+    );
+    const r = await handle.result;
+    const seconds = r.samples / r.sampleRate;
+    log(`run ${run}: ${seconds.toFixed(2)} s of audio in ${Math.round(r.timings.totalMs)} ms (rtf ${(r.timings.totalMs / 1000 / seconds).toFixed(2)})`);
+    log(`stages (ms): ${JSON.stringify(Object.fromEntries(Object.entries(r.timings.stages ?? {}).map(([k, v]) => [k, Math.round(v)])))}`);
+    state.results.clip = { text, refName, audioS: +seconds.toFixed(2), totalMs: Math.round(r.timings.totalMs), wav: await base64(encodeWav(pieces, r.sampleRate)) };
+  }
 }
 
 run()
