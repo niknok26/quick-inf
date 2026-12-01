@@ -180,7 +180,11 @@ export class SpeechEngine {
         // and forth to the CPU: they run faster on the CPU engine outright.
         const onCpu = pipeline.kind === 'moss' && (role === 'sampleFrame' || role === 'codec');
         if (onCpu) gpuOutputs = [];
-        loaded.sessions.set(role, await createGraphSession(files.source(g.graph), onCpu ? null : device, data, gpuOutputs, { freeDimensions }));
+        // Qwen3-TTS on the GPU: 'lazyRelease' frees each run's intermediates at its end instead of keeping them in a
+        // cache that never shrinks. On phones the generation loop's many small runs grow the GPU process to memory
+        // pressure within one page load (ONDEVICE-TTS-HANDOVER §20.2); the images this note warns about are not here.
+        const lazy = pipeline.kind === 'qwen3-tts' && !onCpu;
+        loaded.sessions.set(role, await createGraphSession(files.source(g.graph), onCpu ? null : device, data, gpuOutputs, { freeDimensions, ...(lazy && { storageBufferCacheMode: 'lazyRelease' as const }) }));
       }
       if (options.batch && device && model.pipeline.kind === 'qwen3-tts' && model.pipeline.cpFrameBatches?.length) {
         const pipeline = model.pipeline;
@@ -194,7 +198,7 @@ export class SpeechEngine {
           vocab: cfg.talker_config.vocab_size,
         });
         const cp = new Map<number, InferenceSession>();
-        for (const b of pipeline.cpFrameBatches ?? []) cp.set(b.size, await createGraphSession(files.source(b.graph.graph), device, dataOf(b.graph), []));
+        for (const b of pipeline.cpFrameBatches ?? []) cp.set(b.size, await createGraphSession(files.source(b.graph.graph), device, dataOf(b.graph), [], { storageBufferCacheMode: 'lazyRelease' }));
         loaded.batch = { talker, cp };
       }
       // Binary data files (voices, embeddings) are read now: the files are only open while the model loads.

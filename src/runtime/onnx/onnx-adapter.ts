@@ -1636,9 +1636,12 @@ export async function createGraphSession(
     quantizeWeights?: 4 | 8;
     /** Compute a float16 graph in float32 (see external-weights.ts). */
     computeFloat32?: boolean;
+    /** WebGPU buffer cache mode ('bucket' by default). 'lazyRelease' frees a run's intermediates when it ends
+    instead of keeping them in the cache, which never shrinks (onnx-adapter.ts:1655). */
+    storageBufferCacheMode?: 'bucket' | 'lazyRelease';
   } = {},
 ): Promise<InferenceSession> {
-  const { matMulNBitsAccuracy, optimization = 'all', freeDimensions, quantizeWeights, computeFloat32 } = options;
+  const { matMulNBitsAccuracy, optimization = 'all', freeDimensions, quantizeWeights, computeFloat32, storageBufferCacheMode = 'bucket' } = options;
   const ort = await loadRuntime();
   if (device) {
     const adapter = await getGpuAdapter();
@@ -1652,10 +1655,11 @@ export async function createGraphSession(
         gpuOutputs.length > 0 && {
           preferredOutputLocation: Object.fromEntries(gpuOutputs.map((name) => [name, 'gpu-buffer' as const])),
         }),
-      // Buckets let a run reuse the buffers its earlier layers freed. "lazyRelease" (the chat models' mode) keeps
-      // every intermediate of a run alive until it ends: for an image decoder at 512², several GB more at peak
+      // 'bucket' (the default) lets a run reuse the buffers its earlier layers freed, but the cache never shrinks.
+      // "lazyRelease" frees them at the end of each run: for an image decoder at 512², several GB more at peak
       // (SD Turbo 9.7 → 5.2 GB, Z-Image 12.3 → 7.0 GB), at the cost of about 1–2 GB staying cached between runs.
-      executionProviders: device ? [{ name: 'webgpu', device, storageBufferCacheMode: 'bucket' }] : ['wasm'],
+      // Callers pick per graph (createGraphSession's option); speech's qwen3-tts sessions use 'lazyRelease'.
+      executionProviders: device ? [{ name: 'webgpu', device, storageBufferCacheMode }] : ['wasm'],
       graphOptimizationLevel: optimization,
       ...(freeDimensions && { freeDimensionOverrides: freeDimensions }),
       // Development: ONNX Runtime's per-node log (set in the worker to find a failing kernel).
