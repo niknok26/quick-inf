@@ -241,9 +241,33 @@ export function phonemizeTokens(lex: Lexicon, text: string, fallback?: Fallback,
   return words.map((w) => (Array.isArray(w) ? merge(w, unk) : w));
 }
 
+/** Initialisms the lexicon reads as a word rather than as letters. */
+const SPOKEN_AS_WORD: Record<string, true> = {
+  NASA: true,
+  NATO: true,
+  UNESCO: true,
+  UNICEF: true,
+  SCUBA: true,
+  LASER: true,
+  RADAR: true,
+  GIF: true,
+  JPEG: true,
+  ASCII: true,
+  COVID: true,
+  OK: true,
+};
+
+/**
+ * Writes out initialisms as separate letters, so "AWS" is said A-W-S rather than attempted as a word. The lexicon
+ * has no entry for most of them and the fallback would guess; single letters are all in it.
+ */
+export function expandInitialisms(text: string): string {
+  return text.replace(/\b[A-Z]{2,6}\b/g, (word) => (SPOKEN_AS_WORD[word] ? word : [...word].join(' ')));
+}
+
 /** Misaki's (Kokoro's) phoneme string for a sentence, as misaki.en.G2P gives it: flaps as 'T', glottal stops as 't'. */
 export function misakiPhonemes(lex: Lexicon, text: string, fallback?: Fallback, unk = ''): string {
-  return phonemizeTokens(lex, text, fallback, unk)
+  return phonemizeTokens(lex, expandInitialisms(text), fallback, unk)
     .map((t) => (t.phonemes ?? unk).replaceAll('ɾ', 'T').replaceAll('ʔ', 't') + t.whitespace)
     .join('');
 }

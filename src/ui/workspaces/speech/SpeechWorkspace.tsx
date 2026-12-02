@@ -17,6 +17,8 @@ import { speechStore, useClip, useClipUrl, type Clip } from './speech-store';
 import { encodeWav } from './wav';
 import { useVoices, voiceStore } from './voice-store';
 import { VoicePanel } from './voice-panel';
+import { splitForSpeech } from '../../../narration/split-text';
+import { nextPiece } from './speech-queue';
 
 const TITLE_LENGTH = 48;
 const EXAMPLES = [
@@ -29,6 +31,8 @@ const EXAMPLES = [
 const running = new Map<string, () => void>();
 /** Clips just finished in this visit, to play once when shown. */
 const autoplay = new Set<string>();
+/** Clips started in this visit: their pieces play as they arrive (the Speak press is the gesture). */
+const streamingPlay = new Set<string>();
 
 /** Whole seconds since `since` (ms), ticking each second; 0 when null. */
 function useElapsedSeconds(since: number | null): number {
@@ -180,6 +184,67 @@ function ClipView({ spec, clip, sessionId }: { spec: SpeechModelSpec; clip: Clip
     if (!url || !audio.current || !autoplay.delete(clip.id)) return;
     void audio.current.play().catch(() => {});
   }, [url, clip.id]);
+
+  // Streaming: each piece plays as it becomes ready, and the next starts the moment the last ends. The queue keeps
+  // playing after the clip is saved, so finishing generation does not cut off the piece that is sounding.
+  const pieces = clip.pieceUrls ?? [];
+  const [pieceIndex, setPieceIndex] = useState(0);
+  const [wantsSound, setWantsSound] = useState(() => streamingPlay.has(clip.id));
+  const [waiting, setWaiting] = useState(false);
+  const [needsTap, setNeedsTap] = useState(false);
+  const [drained, setDrained] = useState(() => clip.status === 'done' && (clip.pieceUrls ?? []).length === 0);
+  const index = Math.min(pieceIndex, Math.max(0, pieces.length - 1));
+  const piece = pieces.length > 0 && !drained ? pieces[index] : undefined;
+  const queueing = piece !== undefined;
+
+  // A new clip starts its own queue.
+  useEffect(() => {
+    setPieceIndex(0);
+    setWaiting(false);
+    setNeedsTap(false);
+    setDrained(clip.status === 'done' && (clip.pieceUrls ?? []).length === 0);
+    if (streamingPlay.has(clip.id)) setWantsSound(true);
+  }, [clip.id]);
+
+  useEffect(() => {
+    if (!wantsSound || !piece || !audio.current) return;
+    // The first piece usually arrives after the browser's short activation window has closed, so this can be
+    // refused; the player then asks for one tap instead of failing silently.
+    audio.current.play().then(() => setNeedsTap(false)).catch(() => setNeedsTap(true));
+  }, [wantsSound, piece]);
+
+  const advance = () => {
+    const next = nextPiece(index, pieces.length, clip.status === 'generating');
+    if (next === 'advance') setPieceIndex(index + 1);
+    else if (next === 'wait') setWaiting(true);
+    else setDrained(true);
+  };
+
+  useEffect(() => {
+    const element = audio.current;
+    if (!element) return;
+    element.addEventListener('ended', advance);
+    return () => element.removeEventListener('ended', advance);
+  });
+
+  // A piece that ended while the element was being replaced never reports it: notice the finished clock instead.
+  useEffect(() => {
+    if (!wantsSound || !piece) return;
+    const timer = setInterval(() => {
+      const element = audio.current;
+      if (element && element.duration > 0 && element.currentTime >= element.duration - 0.15) advance();
+    }, 250);
+    return () => clearInterval(timer);
+  });
+
+  // A piece arrived while the player was waiting at the end of what existed.
+  useEffect(() => {
+    if (waiting && index + 1 < pieces.length) {
+      setPieceIndex(index + 1);
+      setWaiting(false);
+    }
+  }, [pieces.length, waiting, index]);
+
   const parts = clip.progress && clip.progress.chunks > 1 ? ` · part ${Math.min(clip.progress.chunk + 1, clip.progress.chunks)} of ${clip.progress.chunks}` : '';
   return (
     <figure className={`speech-view speech-view--${clip.status}`} key={clip.id}>
@@ -194,7 +259,26 @@ function ClipView({ spec, clip, sessionId }: { spec: SpeechModelSpec; clip: Clip
           </span>
         </div>
       )}
-      {clip.status === 'done' && url && (
+      {queueing && (
+        <div className="speech-view__player">
+          <audio controls src={piece.url} ref={audio} onPlay={() => setWantsSound(true)} />
+          {needsTap && (
+            <button
+              type="button"
+              className="button button--ghost button--small"
+              onClick={() => {
+                setNeedsTap(false);
+                setWantsSound(true);
+                void audio.current?.play().catch(() => setNeedsTap(true));
+              }}
+            >
+              Play
+            </button>
+          )}
+          {waiting && <span className="muted">buffering…</span>}
+        </div>
+      )}
+      {clip.status === 'done' && url && drained && (
         <div className="speech-view__player">
           <audio controls src={url} ref={audio} />
           <a className="icon-button" href={url} download={`speech-${clip.id.slice(0, 8)}.wav`} title="Download" aria-label="Download audio">
@@ -214,46 +298,85 @@ function ClipView({ spec, clip, sessionId }: { spec: SpeechModelSpec; clip: Clip
 }
 
 /**
- * Starts speaking with the loaded model: the whole clip is made first (progress shown as it goes), then saved and
- * played. Streaming playback stuttered with the models slower than real time.
+ * Starts speaking with the loaded model: splits the text into pieces, generates and plays each piece as it becomes
+ * ready. When all pieces are done, concatenates the WAV and saves it.
  */
 function startSpeech(sessionId: string, spec: SpeechModelSpec, text: string, settings: SpeechSettings, reference?: { audio: Float32Array; text: string }): void {
   running.get(sessionId)?.();
+  speechStore.clearPieceUrls(sessionId);
+  const pieces = splitForSpeech(text, 250);
   const clip: Clip = {
     id: crypto.randomUUID(),
     text,
     settings: { ...settings },
     createdAt: Date.now(),
     status: 'generating',
-    progress: { chunk: 0, chunks: 1, seconds: 0 },
+    progress: { chunk: 0, chunks: pieces.length, seconds: 0 },
   };
   speechStore.set(sessionId, clip);
   sessionStore.touch(sessionId);
+  streamingPlay.add(clip.id);
   const current = () => {
     const c = speechStore.get(sessionId);
     return c?.id === clip.id ? c : null;
   };
-  const pieces: Float32Array[] = [];
+  const allAudio: Float32Array[] = [];
   let samples = 0;
-  const handle = getRuntimeClient().generateSpeech({ text, settings, reference }, (p) => {
-    pieces.push(p.audio);
-    samples += p.audio.length;
-    const c = current();
-    if (c) speechStore.set(sessionId, { ...c, progress: { chunk: p.chunk, chunks: p.chunks, seconds: samples / spec.sampleRate } });
+  let rate = spec.sampleRate;
+  let firstAudioMs: number | undefined;
+  let cancelled = false;
+  let cancel: (() => void) | undefined;
+  const started = Date.now();
+  // Set before the first request so Stop works from the moment the clip appears.
+  running.set(sessionId, () => {
+    cancelled = true;
+    cancel?.();
   });
-  running.set(sessionId, () => handle.cancel());
-  handle.result
-    .then(async (r) => {
-      await speechStore.saveAudio(sessionId, clip.id, encodeWav(pieces, r.sampleRate));
+
+  void (async () => {
+    try {
+      for (const [i, piece] of pieces.entries()) {
+        if (cancelled) break;
+        // Each piece is kept as it streams in, so it can be played before the next one is made.
+        const audio: Float32Array[] = [];
+        const handle = getRuntimeClient().generateSpeech(reference ? { text: piece, settings, reference } : { text: piece, settings }, (p) => audio.push(p.audio));
+        cancel = handle.cancel;
+        const result = await handle.result;
+        if (cancelled) break;
+        rate = result.sampleRate;
+        firstAudioMs ??= Date.now() - started;
+        allAudio.push(...audio);
+        samples += result.samples;
+        const c = current();
+        if (!c) return;
+        const url = URL.createObjectURL(encodeWav(audio, result.sampleRate));
+        const seconds = result.samples / result.sampleRate;
+        speechStore.set(sessionId, {
+          ...c,
+          pieceUrls: [...(c.pieceUrls ?? []), { url, duration: seconds }],
+          progress: { chunk: i + 1, chunks: pieces.length, seconds: samples / spec.sampleRate },
+        });
+      }
+      if (cancelled) {
+        const c = current();
+        if (c) speechStore.set(sessionId, { ...c, status: 'cancelled', progress: undefined });
+        return;
+      }
+      await speechStore.saveAudio(sessionId, clip.id, encodeWav(allAudio, rate));
       const c = current();
       if (!c) return;
-      autoplay.add(clip.id);
-      speechStore.set(sessionId, { ...c, status: 'done', progress: undefined, seconds: r.samples / r.sampleRate, timings: r.timings });
+      streamingPlay.delete(clip.id);
+      speechStore.set(sessionId, {
+        ...c,
+        status: 'done',
+        progress: undefined,
+        seconds: samples / rate,
+        timings: { firstAudioMs: firstAudioMs ?? Date.now() - started, totalMs: Date.now() - started },
+      });
       sessionStore.touch(sessionId);
-    })
-    .catch((err: unknown) => {
+    } catch (err: unknown) {
       const c = current();
-      if (!c) return;
+      if (!c || cancelled) return;
       const code = err instanceof RuntimeError ? err.code : 'generation-failed';
       const message = err instanceof Error ? err.message : String(err);
       speechStore.set(sessionId, {
@@ -262,8 +385,11 @@ function startSpeech(sessionId: string, spec: SpeechModelSpec, text: string, set
         progress: undefined,
         error: code === 'cancelled' ? undefined : { code, message },
       });
-    })
-    .finally(() => running.delete(sessionId));
+    } finally {
+      running.delete(sessionId);
+      streamingPlay.delete(clip.id);
+    }
+  })();
 }
 
 function SettingsPanel({ spec, settings, onChange }: { spec: SpeechModelSpec; settings: SpeechSettings; onChange: (s: SpeechSettings) => void }) {

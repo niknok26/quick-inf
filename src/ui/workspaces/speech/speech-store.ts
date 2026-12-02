@@ -18,6 +18,8 @@ export interface Clip {
   seconds?: number;
   error?: { code: string; message: string };
   timings?: { firstAudioMs: number; totalMs: number };
+  /** While generating: per-piece object URLs (url + duration in seconds) that are ready for streaming playback. */
+  pieceUrls?: { url: string; duration: number }[];
 }
 
 const cache = new Map<string, Clip | null>();
@@ -42,10 +44,11 @@ export const speechStore = {
   get: read,
   set(sessionId: string, clip: Clip): void {
     cache.set(sessionId, clip);
-    // Progress isn't saved: only the start and the end of a run are.
+    // Progress and streaming piece URLs aren't saved: only the start and the end of a run are, and an object
+    // URL is dead once the page that made it reloads.
     if (clip.status !== 'generating' || clip.progress?.chunk === 0) {
       try {
-        const { progress: _p, ...saved } = clip;
+        const { progress: _p, pieceUrls: _u, ...saved } = clip;
         writeSpeechRecord(sessionId, saved);
       } catch {
         // Not saved; still shown for this visit.
@@ -60,11 +63,22 @@ export const speechStore = {
     notify();
     await dbPut<SpeechRow>('speech', { sessionId, clipId, wav });
   },
+  clearPieceUrls(sessionId: string): void {
+    const clip = cache.get(sessionId);
+    if (!clip || !clip.pieceUrls) return;
+    for (const u of clip.pieceUrls) URL.revokeObjectURL(u.url);
+    cache.set(sessionId, { ...clip, pieceUrls: undefined });
+    notify();
+  },
   forget(sessionId: string): void {
+    const oldClip = cache.get(sessionId);
     cache.delete(sessionId);
     const old = urls.get(sessionId);
     if (old) URL.revokeObjectURL(old.url);
     urls.delete(sessionId);
+    if (oldClip?.pieceUrls) {
+      for (const u of oldClip.pieceUrls) URL.revokeObjectURL(u.url);
+    }
     try {
       localStorage.removeItem(key(sessionId));
     } catch {

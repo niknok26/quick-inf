@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { inflectChunks, inflectNormalize } from './inflect-text';
 import { kittenChunks, kittenNormalize } from './kitten-text';
+import { expandInitialisms } from './misaki';
 
 // Expected values are the Python packages' (kittentts TextPreprocessor, Inflect's normalize_text).
 describe('kittenNormalize', () => {
@@ -49,5 +50,19 @@ describe('inflectNormalize', () => {
 
   it('chunks at sentence ends', () => {
     expect(inflectChunks('Hello from Phonon.  This is a quick test.')).toEqual(['Hello from Phonon.', 'This is a quick test.']);
+  });
+});
+
+describe('expandInitialisms', () => {
+  it('spells out an initialism the lexicon does not know', () => {
+    expect(expandInitialisms('Deploy on AWS today')).toBe('Deploy on A W S today');
+  });
+
+  it('leaves words that are said as words alone', () => {
+    expect(expandInitialisms('NASA and NATO')).toBe('NASA and NATO');
+  });
+
+  it('leaves ordinary capitalised words alone', () => {
+    expect(expandInitialisms('Dennis opened the folder')).toBe('Dennis opened the folder');
   });
 });
