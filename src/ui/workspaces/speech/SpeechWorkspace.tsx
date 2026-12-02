@@ -217,7 +217,11 @@ function ClipView({ spec, clip, sessionId }: { spec: SpeechModelSpec; clip: Clip
     const next = nextPiece(index, pieces.length, clip.status === 'generating');
     if (next === 'advance') setPieceIndex(index + 1);
     else if (next === 'wait') setWaiting(true);
-    else setDrained(true);
+    else {
+      // The saved clip takes over: the pieces' blobs can go.
+      setDrained(true);
+      speechStore.clearPieceUrls(sessionId);
+    }
   };
 
   useEffect(() => {
@@ -261,7 +265,10 @@ function ClipView({ spec, clip, sessionId }: { spec: SpeechModelSpec; clip: Clip
       )}
       {queueing && (
         <div className="speech-view__player">
-          <audio controls src={piece.url} ref={audio} onPlay={() => setWantsSound(true)} />
+          <audio controls src={piece.url} ref={audio} onPlay={() => {
+            setWantsSound(true);
+            setNeedsTap(false);
+          }} />
           {needsTap && (
             <button
               type="button"
