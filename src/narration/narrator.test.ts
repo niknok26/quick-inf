@@ -5,14 +5,16 @@ import { Narrator, type NarrationStore, type NarratorOptions } from './narrator'
 
 const voice = { id: 'v', createdAt: 1, audio: new Float32Array(10), transcript: 'ref' };
 
-function setup(behaviour: (call: number, text: string) => 'ok' | 'fail') {
+function setup(behaviour: (call: number, text: string) => 'ok' | 'fail', useVoice: NarratorOptions['voice'] = voice) {
   const rows = new Map<string, NarrationRow>();
   const cache: NarrationStore = { get: async (k) => rows.get(k), put: async (r) => void rows.set(r.key, r) };
   const calls: string[] = [];
+  const requests: Record<string, unknown>[] = [];
   const client = {
     load: async () => ({}) as never,
     generateSpeech(request: { text: string }, onProgress: (p: { audio: Float32Array; chunk: number; chunks: number }) => void) {
       calls.push(request.text);
+      requests.push(request as unknown as Record<string, unknown>);
       const call = calls.length;
       const outcome = behaviour(call, request.text);
       // Each call makes audio of a different length, so takes can be told apart.
@@ -27,8 +29,8 @@ function setup(behaviour: (call: number, text: string) => 'ok' | 'fail') {
       return { result, cancel: () => {} };
     },
   } as unknown as NarratorOptions['client'];
-  const narrator = new Narrator({ client, modelId: 'm', voice, cache });
-  return { narrator, calls, rows };
+  const narrator = new Narrator({ client, modelId: 'm', voice: useVoice, cache });
+  return { narrator, calls, rows, requests };
 }
 
 const settled = (narrator: Narrator, id: string, state: string) =>
@@ -77,5 +79,14 @@ describe('Narrator', () => {
     narrator.regenerate('a'); // state is queued/generating: nothing cached yet, nothing to replace
     await settled(narrator, 'a', 'cached');
     expect(calls).toEqual(['One.']);
+  });
+
+  it('speaks a built-in voice by its own id, without a reference clip', async () => {
+    const { narrator, requests } = setup(() => 'ok', { id: 'af_heart' });
+    await narrator.start([{ id: 'a', text: 'One.' }], 0);
+    await settled(narrator, 'a', 'cached');
+    expect(requests).toHaveLength(1);
+    expect(requests[0]).not.toHaveProperty('reference');
+    expect(requests[0]).toMatchObject({ settings: { voice: 'af_heart' } });
   });
 });

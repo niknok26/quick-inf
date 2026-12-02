@@ -1,16 +1,19 @@
 // Development harness for deck narration (src/narration): opens a small deck, narrates it in the first saved
-// reference voice (made in a speech tab's Settings) and shows each slide's state as it goes. Reload to see the cache
-// make every slide ready at once. Buttons play a slide or make it again (Regenerate). `window.__narrator` is the
-// Narrator (try `setCurrent(3)`); `window.__bench` has the log.
+// reference voice (made in a speech tab's Settings) or in a built-in voice, and shows each slide's state as it
+// goes. Reload to see the cache make every slide ready at once. Buttons play a slide or make it again
+// (Regenerate). `window.__narrator` is the Narrator (try `setCurrent(3)`); `window.__bench` has the log.
 //
-//   /deck-narration.html?model=qwen3-tts-0.6b-base[&current=0][&slides=<JSON [{"id","text"}]>]
+//   /deck-narration.html?model=qwen3-tts-0.6b-base[&current=0][&slides=<JSON [{"id","text"}]
+//   /deck-narration.html?voice=af_heart      (Kokoro's own voice, no saved clip; model defaults to kokoro-82m)
 
 import { getRuntimeClient } from '../runtime/client';
 import { Narrator, type NarrationSlide } from '../narration/narrator';
 import { listVoices, loadVoice } from '../store/voice-files';
 
 const params = new URLSearchParams(location.search);
-const modelId = params.get('model') ?? 'qwen3-tts-0.6b-base';
+/** A built-in voice id (Kokoro's own voices, e.g. af_heart): no saved reference clip is used. */
+const builtinVoice = params.get('voice');
+const modelId = params.get('model') ?? (builtinVoice ? 'kokoro-82m' : 'qwen3-tts-0.6b-base');
 const SLIDES: NarrationSlide[] = params.has('slides')
   ? (JSON.parse(params.get('slides')!) as NarrationSlide[])
   : [
@@ -31,10 +34,15 @@ const log = (line: string) => {
 };
 
 async function run(): Promise<void> {
-  const first = (await listVoices())[0];
-  if (!first) throw new Error('No saved reference voice: add one in a speech tab\u2019s Settings first.');
-  const voice = await loadVoice(first.id);
-  log(`voice "${voice.name}", ${SLIDES.length} slides, model ${modelId}`);
+  // A built-in voice (Kokoro's own, e.g. af_heart) needs no saved clip; otherwise the first saved reference voice.
+  const voice = builtinVoice
+    ? { id: builtinVoice }
+    : await (async () => {
+        const first = (await listVoices())[0];
+        if (!first) throw new Error('No saved reference voice: add one in a speech tab\u2019s Settings first.');
+        return loadVoice(first.id);
+      })();
+  log(`voice "${'name' in voice ? voice.name : voice.id}", ${SLIDES.length} slides, model ${modelId}`);
   const narrator = new Narrator({ client: getRuntimeClient(), modelId, voice });
   w.__narrator = narrator;
   const last = new Map<string, string>();

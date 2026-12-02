@@ -15,12 +15,13 @@ export interface NarrationSlide {
   text: string;
 }
 
-/** A saved reference voice (see src/store/voices.ts). */
+/** A voice the narrator can use: a saved reference clip, or one built into the model (Kokoro's fixed voices). */
 export interface NarrationVoice {
   id: string;
-  createdAt: number;
-  audio: Float32Array;
-  transcript: string;
+  createdAt?: number;
+  /** Absent for a built-in voice: the model then speaks with `id` as its own, with no reference clip. */
+  audio?: Float32Array;
+  transcript?: string;
 }
 
 /** Where made narration is kept (the on-device cache by default). */
@@ -80,7 +81,7 @@ export class Narrator {
     const { modelId, voice, language = 'english' } = this.options;
     this.entries = await Promise.all(
       slides.map(async (slide) => {
-        const key = await narrationKey({ modelId, voiceId: voice.id, voiceCreatedAt: voice.createdAt, language, text: slide.text });
+        const key = await narrationKey({ modelId, voiceId: voice.id, voiceCreatedAt: voice.createdAt ?? 0, language, text: slide.text });
         const cached = await this.cache.get(key);
         const status: SlideStatus = cached ? { state: 'cached', seconds: cached.seconds } : { state: 'queued' };
         return { slide, key, status };
@@ -217,7 +218,11 @@ export class Narrator {
         entry.status = { state: 'generating', piece: { index: index + 1, of: pieces.length } };
         this.notify();
         const handle = client.generateSpeech(
-          { text: piece, settings: { voice: voice.id, language }, reference: { audio: voice.audio, text: voice.transcript } },
+          {
+            text: piece,
+            settings: { voice: voice.id, language },
+            ...(voice.audio ? { reference: { audio: voice.audio, text: voice.transcript ?? '' } } : {}),
+          },
           (p) => audio.push(p.audio),
         );
         cancelHandle = handle.cancel;
