@@ -77,10 +77,64 @@ async function run(): Promise<void> {
   }
   await narrator.start(SLIDES, Number(params.get('current') ?? 0));
   render();
+  // When each slide became playable, from the moment narration started.
+  const ready = new Map<string, number>();
+  const noteReady = () => {
+    for (const s of SLIDES) if (!ready.has(s.id) && narrator.status(s.id)?.state === 'cached') ready.set(s.id, performance.now() - t0);
+  };
+  narrator.subscribe(noteReady);
+  noteReady();
   for (const s of SLIDES) await narrator.audio(s.id);
+  // Playback that starts each slide as soon as it exists and moves on when the last one ends: the gap is how long
+  // a slide had to wait for the one before it to finish.
+  const gaps: Record<string, number> = {};
+  let previousEnd = 0;
+  for (const s of SLIDES) {
+    const at = Math.max(previousEnd, ready.get(s.id) ?? previousEnd);
+    gaps[s.id] = Math.round(at - previousEnd);
+    previousEnd = at + (narrator.status(s.id)?.seconds ?? 0) * 1000;
+  }
+  state.results.gaps = gaps;
+  log(`seam gaps ms: ${JSON.stringify(gaps)}`);
   state.results.statuses = Object.fromEntries(SLIDES.map((s) => [s.id, narrator.status(s.id)]));
   log('all slides ready');
   render();
+  // Autoplay: start slide 1 as soon as it exists and move on when it ends, which is what the gaps above model.
+  // The first play needs a user gesture on most browsers; the harness logs the refusal rather than hiding it.
+  if (params.has('autoplay')) {
+    // Browsers only allow sound after a gesture: a full-page button makes that explicit and testable.
+    const gate = document.createElement('button');
+    gate.textContent = 'Tap to play the deck';
+    gate.style.cssText = 'position:fixed;inset:0;font:16px monospace;z-index:9';
+    document.body.append(gate);
+    await new Promise<void>((resolve) => {
+      gate.onclick = () => {
+        gate.remove();
+        resolve();
+      };
+    });
+    let ended = performance.now();
+    const played: Record<string, number | string> = {};
+    for (const [index, slide] of SLIDES.entries()) {
+      const element = new Audio(URL.createObjectURL(await narrator.audio(slide.id)));
+      const start = performance.now();
+      try {
+        await element.play();
+      } catch (err) {
+        played[slide.id] = `blocked: ${err instanceof Error ? err.message : String(err)}`;
+        break;
+      }
+      if (index > 0) played[slide.id] = Math.round(start - ended);
+      await new Promise<void>((resolve) => {
+        element.onended = () => resolve();
+        element.onerror = () => resolve();
+      });
+      ended = performance.now();
+    }
+    state.results.played = played;
+    log(`autoplay gaps ms: ${JSON.stringify(played)}`);
+    render();
+  }
 }
 
 run()
