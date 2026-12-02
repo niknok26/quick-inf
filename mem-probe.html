@@ -1,0 +1,73 @@
+<!doctype html>
+<!-- Memory forensics for the phone degradation/crash (ONDEVICE-TTS-HANDOVER §20.4): generates repeat=N fixed-length
+     runs, samples live GPUBuffers 3 s after each run.
+       /mem-probe.html?model=<id>&ref=<name>&repeat=6&temp=0
+     Results as window.__bench {done, error, log}. -->
+<html><head><meta charset="utf-8"><title>mem probe</title></head>
+<body><pre id="out" style="font: 12px monospace; white-space: pre-wrap"></pre>
+<script type="module">
+import { getRuntimeClient } from '/src/runtime/client.ts';
+
+const params = new URLSearchParams(location.search);
+const MODEL_ID = params.get('model') ?? 'qwen3-tts-0.6b-base';
+const refName = params.get('ref') ?? 'ref6';
+const text = params.get('text') ?? 'The quick brown fox jumps over the lazy dog near the riverbank while the wind keeps moving.';
+const SAMPLE_RATE = 24000;
+
+const state = { done: false, error: undefined, log: [] };
+window.__bench = state;
+const out = document.getElementById('out');
+const log = (line) => { state.log.push(line); out.textContent += line + '\n'; };
+
+// Live-buffer accounting: wrap createBuffer; a buffer counts as live until destroy() or GC of an un-destroyed one.
+const live = new Map(); // id -> { size, stack }
+let nextId = 0;
+const registry = new FinalizationRegistry((id) => live.delete(id));
+const origCreate = GPUDevice.prototype.createBuffer;
+GPUDevice.prototype.createBuffer = function (desc) {
+  const buf = origCreate.call(this, desc);
+  const id = ++nextId;
+  const stack = (new Error().stack || '').split('\n').slice(1, 5).map((s) => s.trim().replace(/https?:\/\/[^ )]*\//g, '')).join(' <- ');
+  live.set(id, { size: desc.size, stack });
+  const origDestroy = buf.destroy.bind(buf);
+  buf.destroy = () => { live.delete(id); origDestroy(); };
+  registry.register(buf, id, buf);
+  return buf;
+};
+
+async function dumpLive(tag) {
+  await new Promise((r) => setTimeout(r, 3000)); // let GC settle
+  let total = 0;
+  const bySite = new Map();
+  for (const { size, stack } of live.values()) {
+    total += size;
+    const key = stack.slice(0, 160);
+    const e = bySite.get(key) ?? { n: 0, bytes: 0 };
+    e.n++; e.bytes += size;
+    bySite.set(key, e);
+  }
+  log(`${tag}: ${live.size} buffers, ${(total / 1048576).toFixed(0)} MB`);
+  for (const [site, e] of [...bySite.entries()].sort((a, b) => b[1].bytes - a[1].bytes).slice(0, 12))
+    log(`   ${(e.bytes / 1048576).toFixed(1)} MB x${e.n}  ${site}`);
+}
+
+async function run() {
+  const base = `/__models/refs/local/${refName}`;
+  const refText = (await fetch(`${base}.txt`).then((r) => r.text())).trim();
+  const meta = await (await fetch(`${base}.codes.json`)).json();
+  const reference = { codes: { ...meta, data: new Uint8Array(await (await fetch(`${base}.codes.bin`)).arrayBuffer()) }, text: refText };
+  const client = getRuntimeClient();
+  const loaded = await client.load(MODEL_ID);
+  log(`loaded on the ${loaded.processor}`);
+  await dumpLive('after load');
+  for (let run = 1; run <= Number(params.get('repeat') ?? 6); run++) {
+    const t0 = performance.now();
+    const r = await client.generateSpeech({ text, settings: { voice: 'clone', language: 'english', ...(params.has('temp') && { temperature: Number(params.get('temp')) }) }, reference }, () => {}).result;
+    const seconds = r.samples / r.sampleRate;
+    log(`run ${run}: ${seconds.toFixed(2)} s audio in ${Math.round(performance.now() - t0)} ms (rtf ${((performance.now() - t0) / 1000 / seconds).toFixed(2)})`);
+    await dumpLive(`after run ${run}`);
+  }
+}
+
+run().then(() => { state.done = true; }).catch((e) => { state.error = String(e && e.stack || e); log('error: ' + String(e)); });
+</script></body></html>
