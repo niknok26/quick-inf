@@ -883,7 +883,7 @@ export class SpeechEngine {
             cpFrame.run({
               hidden: new ort.Tensor('float32', hidden, [1, 1, width]),
               c0: new ort.Tensor('int64', BigInt64Array.of(BigInt(c0)), [1, 1]),
-              gumbel: new ort.Tensor('float32', gumbelNoise((groups - 1) * cpVocab, 0.9), [groups - 1, 1, cpVocab]),
+              gumbel: new ort.Tensor('float32', gumbelNoise((groups - 1) * cpVocab, Math.max(0, request.settings.temperature ?? 0.9)), [groups - 1, 1, cpVocab]),
             }),
           );
           for (const code of out.codes!.data as Float32Array) frame.push(Math.round(code));
@@ -1658,7 +1658,7 @@ export class SpeechEngine {
           cpFrame.run({
             hidden: new ort.Tensor('float32', hidden, [size, 1, width]),
             c0: new ort.Tensor('int64', c0, [size, 1]),
-            gumbel: new ort.Tensor('float32', gumbelNoise(size * (groups - 1) * cpVocab, 0.9), [size, groups - 1, cpVocab]),
+            gumbel: new ort.Tensor('float32', gumbelNoise(size * (groups - 1) * cpVocab, Math.max(0, ...chosen.map((s) => s.request.settings.temperature ?? 0.9))), [size, groups - 1, cpVocab]),
           }),
         );
         const codes = out.codes!.data as Float32Array;
@@ -2535,6 +2535,8 @@ function gumbelNoise(count: number, temperature: number): Float32Array {
 
 function sampleTopK(logits: Float32Array, temperature = 0.9, k = 50): number {
   const order = topIndices(logits, k);
+  // Temperature 0 is greedy: dividing by it would make every weight NaN and return the k-th token instead.
+  if (!(temperature > 0)) return order[0]!;
   const max = logits[order[0]!]! / temperature;
   const weights = order.map((i) => Math.exp(logits[i]! / temperature - max));
   let u = Math.random() * weights.reduce((a, b) => a + b, 0);
