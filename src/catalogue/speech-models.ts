@@ -350,6 +350,12 @@ export interface SpeechSettings {
 
 const APACHE_2: ModelLicense = { name: 'Apache 2.0', url: 'https://www.apache.org/licenses/LICENSE-2.0' };
 
+/** Kokoro is Apache 2.0, but its v1.0 training set includes CC BY audio, which those licences ask be credited. */
+const KOKORO_LICENSE: ModelLicense = {
+  ...APACHE_2,
+  notice: 'Trained in part on Koniwa "tnc" (CC BY 3.0) and SIWIS (CC BY 4.0) audio',
+};
+
 const CHATTERBOX_MIT: ModelLicense = { name: 'MIT', url: 'https://github.com/resemble-ai/chatterbox/blob/master/LICENSE' };
 
 const OPENRAIL: ModelLicense = {
@@ -845,7 +851,7 @@ const ALL_SPEECH_MODELS: readonly SpeechModelSpec[] = [
     parameters: '82M',
     parameterCount: 82_000_000,
     summary: 'Natural, warm English speech from a small model, with twenty American voices.',
-    license: APACHE_2,
+    license: KOKORO_LICENSE,
     source: { host: 'huggingface', repo: 'onnx-community/Kokoro-82M-v1.0-ONNX', revision: '1939ad2a8e416c0acfeecc08a694d14ef25f2231' },
     precision: 'q4',
     sampleRate: 24000,
