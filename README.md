@@ -47,4 +47,5 @@ educational, research and public institutions). Commercial use needs a separate 
 
 Third-party code keeps its own licence: the npm dependencies theirs, ONNX Runtime Web MIT (notices in
 `public/third-party/onnxruntime-web/`). The models are not part of this repository; each is downloaded from its own
-repository under its own licence, which the app shows.
+repository under its own licence, which the app shows, and the copied licence text and credits are served at
+`/third-party/kokoro/` and `/third-party/qwen-tts/`.
