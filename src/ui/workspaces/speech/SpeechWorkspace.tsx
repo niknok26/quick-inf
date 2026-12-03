@@ -29,8 +29,6 @@ const EXAMPLES = [
 
 /** Stops the run in progress, per session. */
 const running = new Map<string, () => void>();
-/** Clips just finished in this visit, to play once when shown. */
-const autoplay = new Set<string>();
 /** Clips started in this visit: their pieces play as they arrive (the Speak press is the gesture). */
 const streamingPlay = new Set<string>();
 
@@ -179,12 +177,6 @@ function ClipView({ spec, clip, sessionId }: { spec: SpeechModelSpec; clip: Clip
   const elapsed = useElapsedSeconds(clip.status === 'generating' ? clip.createdAt : null);
   const progress = clip.progress ? clip.progress.chunk / Math.max(1, clip.progress.chunks) : 0;
   const audio = useRef<HTMLAudioElement>(null);
-  // A clip just made plays once by itself; one reopened later waits for its play button.
-  useEffect(() => {
-    if (!url || !audio.current || !autoplay.delete(clip.id)) return;
-    void audio.current.play().catch(() => {});
-  }, [url, clip.id]);
-
   // Streaming: each piece plays as it becomes ready, and the next starts the moment the last ends. The queue keeps
   // playing after the clip is saved, so finishing generation does not cut off the piece that is sounding.
   const pieces = clip.pieceUrls ?? [];
@@ -236,7 +228,8 @@ function ClipView({ spec, clip, sessionId }: { spec: SpeechModelSpec; clip: Clip
     if (!wantsSound || !piece) return;
     const timer = setInterval(() => {
       const element = audio.current;
-      if (element && element.duration > 0 && element.currentTime >= element.duration - 0.15) advance();
+      // Only once it has actually stopped: a playing element passes this threshold just before its end.
+      if (element && element.duration > 0 && (element.ended || element.paused) && element.currentTime >= element.duration - 0.15) advance();
     }, 250);
     return () => clearInterval(timer);
   });
